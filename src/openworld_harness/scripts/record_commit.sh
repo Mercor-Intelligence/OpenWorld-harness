@@ -59,11 +59,13 @@ else
     # Within stage_timeout seconds, where the image's timeout supports -k:
     # staging a huge workspace must not use up the submission's time, and
     # TERM first lets git remove its own lock. Old busybox stages unbounded.
+    staged=0
+    stage_err=""
     if [ -n "$stage_timeout" ] && timeout -k 5 5 true >/dev/null 2>&1; then
         marker=$(mktemp 2>/dev/null) || marker=""
-        staged=0
         started=$(date +%s)
-        timeout -k 10 "$stage_timeout" git add -A 2>/dev/null || staged=$?
+        stage_err=$(timeout -k 10 "$stage_timeout" git add -A 2>&1 >/dev/null) \
+            || staged=$?
         took=$(( $(date +%s) - started ))
         # Timed out: GNU timeout exits 124, or 137 after -k; busybox's execs
         # git, which then dies of the TERM itself (143). Killed early with
@@ -102,7 +104,20 @@ else
         fi
         [ -n "$marker" ] && rm -f "$marker"
     else
-        git add -A 2>/dev/null || true
+        stage_err=$(git add -A 2>&1 >/dev/null) || staged=$?
+    fi
+    if [ "$staged" -ne 0 ]; then
+        if [ "$keep_head" = 1 ]; then
+            rm -f "$index" "$index.lock"
+            unset GIT_INDEX_FILE
+        fi
+        echo "Staging (git add -A) failed (exit $staged); nothing was recorded." \
+            "Exclude problematic paths in .git/info/exclude or commit only" \
+            "what matters and submit that commit hash." >&2
+        if [ -n "$stage_err" ]; then
+            printf '%s\n' "$stage_err" >&2
+        fi
+        exit 5
     fi
     if [ "$keep_head" = 1 ]; then
         tree=$(git write-tree 2>/dev/null) || tree=""
