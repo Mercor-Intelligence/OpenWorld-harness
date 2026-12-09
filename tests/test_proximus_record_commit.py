@@ -377,11 +377,15 @@ async def test_staging_failure_does_not_silently_record_stale_head(
     instead of falling through to a stale HEAD or an empty snapshot commit."""
     repo, home, subs = workspace
     baseline = git(repo, home, "rev-parse", "HEAD")
+    (repo / "main.py").write_text("print('staged')\n")
+    git(repo, home, "add", "main.py")
+    index_before_failure = (repo / ".git" / "index").read_bytes()
     real_git = shutil.which("git")
     shim(
         tmp_path / "bin",
         "git",
         f'if [ "$1" = add ]; then\n'
+        f'  {real_git} add -- main.py || exit "$?"\n'
         f'  echo "fatal: adding files failed" >&2\n'
         f"  exit 128\n"
         f"fi\n"
@@ -403,11 +407,42 @@ async def test_staging_failure_does_not_silently_record_stale_head(
     assert "exit 128" in message
     assert "fatal: adding files failed" in message
     assert git(repo, home, "rev-parse", "HEAD") == baseline
+    assert (repo / ".git" / "index").read_bytes() == index_before_failure
+    assert git(repo, home, "show", ":main.py") == "print('staged')"
     assert git(repo, home, "for-each-ref", "refs/proximus") == ""
     assert not list((repo / ".git").glob("proximus-snapshot-index*"))
     assert [row["ok"] for row in subs.summary()] == [False]
     assert (repo / "main.py").read_text() == "print('v2')\n"
     assert (repo / "solution.py").read_text() == "print('solved')\n"
+
+
+async def test_successful_staging_does_not_overwrite_a_concurrent_index_update(
+    workspace, tmp_path
+):
+    repo, home, subs = workspace
+    baseline = git(repo, home, "rev-parse", "HEAD")
+    real_git = shutil.which("git")
+    shim(
+        tmp_path / "bin",
+        "git",
+        f'if [ "$1" = add ]; then\n'
+        f'  {real_git} "$@" || exit "$?"\n'
+        f'  env -u GIT_INDEX_FILE {real_git} add -- concurrent.py || exit "$?"\n'
+        f"  exit 0\n"
+        f"fi\n"
+        f'exec {real_git} "$@"',
+    )
+    (repo / "main.py").write_text("print('v2')\n")
+    (repo / "concurrent.py").write_text("print('staged elsewhere')\n")
+
+    with pytest.raises(SubmissionError, match="Git index changed during staging"):
+        await shimmed(subs, home, tmp_path / "bin").submit("")
+
+    assert git(repo, home, "rev-parse", "HEAD") == baseline
+    assert git(repo, home, "diff", "--cached", "--name-only") == "concurrent.py"
+    assert git(repo, home, "for-each-ref", "refs/proximus") == ""
+    assert not list((repo / ".git").glob("proximus-snapshot-index*"))
+    assert not (repo / ".git" / "index.lock").exists()
 
 
 @pytest.mark.skipif(
