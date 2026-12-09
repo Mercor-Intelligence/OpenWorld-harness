@@ -364,3 +364,106 @@ async def test_a_timeout_without_kill_option_stages_unbounded(workspace, tmp_pat
     submission = await shimmed(subs, home, tmp_path / "bin").submit("")
     assert submission.harness_committed is True
     assert "print('v2')" in git(repo, home, "show", f"{submission.hash}:main.py")
+
+
+@pytest.mark.parametrize(
+    ("bounded", "auto"),
+    [(True, False), (True, True), (False, False), (False, True)],
+)
+async def test_staging_failure_does_not_silently_record_stale_head(
+    workspace, tmp_path, bounded, auto
+):
+    """Any non-timeout failure from ``git add -A`` must fail the submission
+    instead of falling through to a stale HEAD or an empty snapshot commit."""
+    repo, home, subs = workspace
+    baseline = git(repo, home, "rev-parse", "HEAD")
+    (repo / "main.py").write_text("print('staged')\n")
+    git(repo, home, "add", "main.py")
+    index_before_failure = (repo / ".git" / "index").read_bytes()
+    real_git = shutil.which("git")
+    shim(
+        tmp_path / "bin",
+        "git",
+        f'if [ "$1" = add ]; then\n'
+        f'  {real_git} add -- main.py || exit "$?"\n'
+        f'  echo "fatal: adding files failed" >&2\n'
+        f"  exit 128\n"
+        f"fi\n"
+        f'exec {real_git} "$@"',
+    )
+    if not bounded:
+        shim(
+            tmp_path / "bin",
+            "timeout",
+            'case " $* " in *" -k "*) exit 125 ;; esac\nshift\nexec "$@"',
+        )
+    (repo / "main.py").write_text("print('v2')\n")
+    (repo / "solution.py").write_text("print('solved')\n")
+
+    with pytest.raises(SubmissionError) as excinfo:
+        await shimmed(subs, home, tmp_path / "bin").submit("", auto=auto)
+
+    message = str(excinfo.value)
+    assert "exit 128" in message
+    assert "fatal: adding files failed" in message
+    assert git(repo, home, "rev-parse", "HEAD") == baseline
+    assert (repo / ".git" / "index").read_bytes() == index_before_failure
+    assert git(repo, home, "show", ":main.py") == "print('staged')"
+    assert git(repo, home, "for-each-ref", "refs/proximus") == ""
+    assert not list((repo / ".git").glob("proximus-snapshot-index*"))
+    assert [row["ok"] for row in subs.summary()] == [False]
+    assert (repo / "main.py").read_text() == "print('v2')\n"
+    assert (repo / "solution.py").read_text() == "print('solved')\n"
+
+
+async def test_successful_staging_does_not_overwrite_a_concurrent_index_update(
+    workspace, tmp_path
+):
+    repo, home, subs = workspace
+    baseline = git(repo, home, "rev-parse", "HEAD")
+    real_git = shutil.which("git")
+    shim(
+        tmp_path / "bin",
+        "git",
+        f'if [ "$1" = add ]; then\n'
+        f'  {real_git} "$@" || exit "$?"\n'
+        f'  env -u GIT_INDEX_FILE {real_git} add -- concurrent.py || exit "$?"\n'
+        f"  exit 0\n"
+        f"fi\n"
+        f'exec {real_git} "$@"',
+    )
+    (repo / "main.py").write_text("print('v2')\n")
+    (repo / "concurrent.py").write_text("print('staged elsewhere')\n")
+
+    with pytest.raises(SubmissionError, match="Git index changed during staging"):
+        await shimmed(subs, home, tmp_path / "bin").submit("")
+
+    assert git(repo, home, "rev-parse", "HEAD") == baseline
+    assert git(repo, home, "diff", "--cached", "--name-only") == "concurrent.py"
+    assert git(repo, home, "for-each-ref", "refs/proximus") == ""
+    assert not list((repo / ".git").glob("proximus-snapshot-index*"))
+    assert not (repo / ".git" / "index.lock").exists()
+
+
+@pytest.mark.skipif(
+    os.geteuid() == 0, reason="root bypasses chmod 000 read restrictions"
+)
+async def test_unreadable_file_fails_staging_instead_of_losing_work(workspace):
+    """Real git (no shims): an unreadable file makes ``git add -A`` exit 128;
+    the submission must fail rather than pinning an empty commit of stale HEAD."""
+    repo, home, subs = workspace
+    baseline = git(repo, home, "rev-parse", "HEAD")
+    (repo / "main.py").write_text("print('v2')\n")
+    unreadable = repo / "secret.bin"
+    unreadable.write_bytes(b"secret")
+    unreadable.chmod(0o000)
+    try:
+        with pytest.raises(SubmissionError) as excinfo:
+            await subs.submit("")
+        assert "exit 128" in str(excinfo.value)
+        assert "secret.bin" in str(excinfo.value)
+        assert git(repo, home, "rev-parse", "HEAD") == baseline
+        assert git(repo, home, "for-each-ref", "refs/proximus") == ""
+        assert (repo / "main.py").read_text() == "print('v2')\n"
+    finally:
+        unreadable.chmod(0o644)

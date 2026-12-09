@@ -40,41 +40,47 @@ else
     # Stage everything the exclude list allows, then commit if the tree
     # moved; a clean tree with HEAD reuses that commit (confirm-reuse).
     gitdir=$(git rev-parse --git-dir 2>/dev/null) || gitdir=.git
-    # The exit snapshot stages on its own index: a lock left on the model's
-    # (a git command its bash timeout killed) does not block it.
-    if [ "$keep_head" != 1 ] && [ -e "$gitdir/index.lock" ]; then
-        echo "Another git process holds $gitdir/index.lock, so nothing was" \
+    live_index=$(git rev-parse --git-path index) || exit 5
+    live_lock="$live_index.lock"
+    # An exit snapshot can proceed while the workspace index is locked.
+    if [ "$keep_head" != 1 ] && [ -e "$live_lock" ]; then
+        echo "Another git process holds $live_lock, so nothing was" \
             "recorded. If no git command of yours is still running, remove" \
             "that file and submit again." >&2
         exit 9
     fi
-    index="$gitdir/index"
-    if [ "$keep_head" = 1 ]; then
-        index="$(cd "$gitdir" && pwd -P)/proximus-snapshot-index"
-        rm -f "$index" "$index.lock"
-        cp "$gitdir/index" "$index" 2>/dev/null || true  # its stat cache
-        GIT_INDEX_FILE=$index
-        export GIT_INDEX_FILE
+    private_dir=$(mktemp -d "$(dirname "$live_index")/proximus-snapshot-index.XXXXXX") || exit 5
+    saved_index="$private_dir/original"
+    index="$private_dir/staged"
+    live_lock_owned=0
+    cleanup_indexes() {
+        [ "$live_lock_owned" = 0 ] || rm -f "$live_lock"
+        rm -rf "$private_dir"
+    }
+    trap cleanup_indexes 0
+    trap 'exit 143' TERM
+    if [ -e "$live_index" ]; then
+        cp "$live_index" "$saved_index" && cp "$saved_index" "$index" || {
+            echo "Could not copy the workspace Git index; nothing was recorded." >&2
+            exit 5
+        }
     fi
     # Within stage_timeout seconds, where the image's timeout supports -k:
     # staging a huge workspace must not use up the submission's time, and
     # TERM first lets git remove its own lock. Old busybox stages unbounded.
+    staged=0
+    stage_err=""
     if [ -n "$stage_timeout" ] && timeout -k 5 5 true >/dev/null 2>&1; then
         marker=$(mktemp 2>/dev/null) || marker=""
-        staged=0
         started=$(date +%s)
-        timeout -k 10 "$stage_timeout" git add -A 2>/dev/null || staged=$?
+        stage_err=$(timeout -k 10 "$stage_timeout" env GIT_INDEX_FILE="$index" git add -A 2>&1 >/dev/null) \
+            || staged=$?
         took=$(( $(date +%s) - started ))
         # Timed out: GNU timeout exits 124, or 137 after -k; busybox's execs
         # git, which then dies of the TERM itself (143). Killed early with
         # 137/143, git ran out of memory or was stopped, not out of time.
         if [ "$staged" -eq 124 ] || [ "$staged" -eq 137 ] \
             || [ "$staged" -eq 143 ]; then
-            rm -f "$index.lock"
-            if [ "$keep_head" = 1 ]; then
-                rm -f "$index"
-                unset GIT_INDEX_FILE
-            fi
             if [ -n "$marker" ]; then
                 timeout 20 find "$gitdir/objects" -type f -name 'tmp_*' \
                     -newer "$marker" -exec rm -f {} + 2>/dev/null
@@ -102,12 +108,46 @@ else
         fi
         [ -n "$marker" ] && rm -f "$marker"
     else
-        git add -A 2>/dev/null || true
+        stage_err=$(GIT_INDEX_FILE="$index" git add -A 2>&1 >/dev/null) || staged=$?
+    fi
+    if [ "$staged" -ne 0 ]; then
+        echo "Staging (git add -A) failed (exit $staged); nothing was recorded." \
+            "Exclude problematic paths in .git/info/exclude or commit only" \
+            "what matters and submit that commit hash." >&2
+        if [ -n "$stage_err" ]; then
+            printf '%s\n' "$stage_err" >&2
+        fi
+        exit 5
+    fi
+    if [ "$keep_head" != 1 ]; then
+        # Lock the workspace index only for the handoff. A failed add never
+        # touches it, and successful staging must not replace concurrent edits.
+        if ! (set -C; : > "$live_lock") 2>/dev/null; then
+            echo "Could not lock $live_lock; nothing was recorded. Retry submission." >&2
+            exit 9
+        fi
+        live_lock_owned=1
+        if [ -e "$saved_index" ]; then
+            cmp -s "$saved_index" "$live_index" || {
+                echo "Git index changed during staging; nothing was recorded. Retry submission." >&2
+                exit 9
+            }
+        elif [ -e "$live_index" ]; then
+            echo "Git index changed during staging; nothing was recorded. Retry submission." >&2
+            exit 9
+        fi
+        if [ -e "$index" ]; then
+            cat "$index" > "$live_lock" && mv -f "$live_lock" "$live_index" || {
+                echo "Could not update $live_index; nothing was recorded." >&2
+                exit 5
+            }
+        else
+            rm -f "$live_lock" || exit 5
+        fi
+        live_lock_owned=0
     fi
     if [ "$keep_head" = 1 ]; then
-        tree=$(git write-tree 2>/dev/null) || tree=""
-        rm -f "$index"
-        unset GIT_INDEX_FILE
+        tree=$(GIT_INDEX_FILE="$index" git write-tree 2>/dev/null) || tree=""
         [ -n "$tree" ] || {
             echo "could not snapshot the current workspace" >&2
             exit 5
