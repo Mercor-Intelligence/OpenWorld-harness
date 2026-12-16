@@ -4,6 +4,8 @@ import base64
 import copy
 import io
 import logging
+import os
+import shutil
 
 import pytest
 from PIL import Image
@@ -154,3 +156,31 @@ def test_save_failure_is_nonfatal(tmp_path, caplog, failure):
 
     assert path is None
     assert "Could not save viewed image turn0001-00.png" in caplog.text
+
+
+def test_save_never_writes_through_a_planted_symlink(tmp_path):
+    # logs_dir can be bind-mounted into the sandbox, where the agent can plant links.
+    victim = tmp_path / "victim"
+    victim.write_text("host file")
+    logs = tmp_path / "logs"
+    (logs / "images").mkdir(parents=True)
+    os.symlink(victim, logs / "images" / "turn0001-00.png")
+    path = images.save(
+        ("image/png", base64.b64encode(b"x").decode()),
+        logs,
+        turn=1,
+        index=0,
+        logger=logging.getLogger(__name__),
+    )
+    assert path is None and victim.read_text() == "host file"
+
+    shutil.rmtree(logs / "images")
+    os.symlink(tmp_path, logs / "images")
+    path = images.save(
+        ("image/png", base64.b64encode(b"x").decode()),
+        logs,
+        turn=1,
+        index=0,
+        logger=logging.getLogger(__name__),
+    )
+    assert path is None and not (tmp_path / "turn0001-00.png").exists()

@@ -301,3 +301,29 @@ def test_ak_is_parsed_like_harbor(tmp_path, example, capsys):
         example, capsys, [*argv[:5], "--ak", "novalue"]
     )
     assert "--attempts" in run_error(example, capsys, [*argv[:5], "--attempts", "0"])
+
+
+def test_a_task_with_a_link_is_refused_before_anything_is_written(
+    tmp_path, example, capsys
+):
+    task = write_task(tmp_path / "src", toml=CPU_TASK_TOML)
+    (tmp_path / "secret").write_text("host file")
+    (task / "instruction.md").unlink()
+    (task / "instruction.md").symlink_to(tmp_path / "secret")
+    out = tmp_path / "out"
+    err = run_error(example, capsys, [str(task), "--model", MODEL, "--out", str(out)])
+    assert "not links or special files" in err and not out.exists()
+
+
+def test_a_compose_task_cannot_steer_docker_compose_on_the_host(
+    tmp_path, example, capsys
+):
+    toml = CPU_TASK_TOML + '\n[environment.env]\nPATH = ".:/usr/bin"\n'
+    task = write_task(tmp_path / "src", toml=toml)
+    out = tmp_path / "out"
+    argv = [str(task), "--model", MODEL, "--out", str(out)]
+    assert example.jobs.main(argv) == 0  # no compose file: Harbor runs no compose
+    capsys.readouterr()
+    (task / "environment" / "docker-compose.yaml").write_text("services: {}\n")
+    err = run_error(example, capsys, [*argv[:-1], str(tmp_path / "out2")])
+    assert "sets PATH, which Harbor passes to `docker compose`" in err

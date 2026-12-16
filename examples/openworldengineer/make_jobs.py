@@ -61,6 +61,10 @@ ATTEMPTS = 8
 NO_NETWORK = "no-network"
 # Marks a task copy this script made, so it is the only directory it ever replaces.
 COPY_MARKER = ".owe-offline-copy"
+# Task env names Docker, Compose, the shell or the loader read to pick a program or
+# its settings. Harbor runs `docker compose` on the host with a compose task's env.
+COMPOSE_STEERING_ENV = frozenset({"PATH", "HOME", "ENV", "BASH_ENV"})
+COMPOSE_STEERING_PREFIXES = ("COMPOSE_", "DOCKER_", "BUILDX_", "BUILDKIT_", "LD_")
 
 _TABLE_HEADER = re.compile(r"^\s*\[")
 _AGENT_HEADER = re.compile(r"^\s*\[\s*agent\s*\]\s*(#.*)?$")
@@ -168,11 +172,37 @@ def offline_task_copy(task_dir: Path, dest: Path, text: str) -> Path:
         except OSError:
             shutil.copy2(src, dst)
 
+    refuse_links(task_dir)
     shutil.copytree(task_dir, dest, symlinks=True, copy_function=link)
     (dest / "task.toml").unlink()  # a hard link: never write through it
     (dest / "task.toml").write_text(text)
-    (dest / COPY_MARKER).write_text(f"{task_dir}\n")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with os.fdopen(os.open(dest / COPY_MARKER, flags, 0o644), "w") as marker:
+        marker.write(f"{task_dir}\n")
     return dest
+
+
+def refuse_links(task_dir: Path) -> None:
+    """Raise ValueError unless ``task_dir`` holds only files and directories: a
+    symlink would have this script or Harbor read or write a host file of the
+    task's choosing."""
+    for root, dirs, files in os.walk(task_dir):
+        for name in dirs + files:
+            path = Path(root, name)
+            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                raise ValueError(
+                    f"{path}: a task may hold only files and directories, "
+                    "not links or special files"
+                )
+
+
+def compose_steering_env(config: TaskConfig) -> list[str]:
+    """The task env names that would steer Harbor's host-side `docker compose`."""
+    return sorted(
+        name
+        for name in config.environment.env
+        if name in COMPOSE_STEERING_ENV or name.startswith(COMPOSE_STEERING_PREFIXES)
+    )
 
 
 @dataclass
@@ -206,11 +236,16 @@ def plan_task(
         raise ValueError(f"--out {out} is inside the task {task_dir}")
     if task_dir.is_relative_to(out):
         raise ValueError(f"{task_dir} is inside --out {out}; pass the original task")
+    refuse_links(task_dir)
     text = (task_dir / "task.toml").read_text()
-    if (
-        TaskConfig.model_validate_toml(text).environment.gpus
-        and environment == "docker"
-    ):
+    config = TaskConfig.model_validate_toml(text)
+    steering = compose_steering_env(config)
+    if steering and (task_dir / "environment" / "docker-compose.yaml").is_file():
+        raise ValueError(
+            f"{task_dir}: [environment.env] sets {', '.join(steering)}, which "
+            "Harbor passes to `docker compose` on the host"
+        )
+    if config.environment.gpus and environment == "docker":
         return (
             "needs a GPU, and Harbor's docker environment allocates none (--env modal)"
         )

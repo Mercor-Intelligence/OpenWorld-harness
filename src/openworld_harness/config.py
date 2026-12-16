@@ -11,8 +11,14 @@ from pydantic import ConfigDict, Field, field_validator, model_validator
 BUDGET_MARGIN_SEC = 120
 # Options of the web tools (OpenWorldConfig.web_*).
 WEB_OPTION_PREFIX = "web_"
-# Host paths, which a task table may not set (nor the web options).
-RUN_ONLY_OPTIONS = frozenset({"static_git_path"})
+# Host paths and the model's credentials and endpoint, which a task table may
+# not set (nor the web options): a task naming both would send a runner secret
+# to a server of its choosing.
+RUN_ONLY_OPTIONS = frozenset({"static_git_path", "api_key_env", "api_base"})
+# llm_call_kwargs keys a task table may not set, for the same reason.
+RUN_ONLY_LLM_CALL_KWARGS = frozenset(
+    {"api_base", "api_key", "base_url", "custom_llm_provider"}
+)
 
 
 class ProximusConfig(AgentOptions):

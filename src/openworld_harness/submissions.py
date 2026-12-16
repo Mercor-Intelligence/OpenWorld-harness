@@ -1,8 +1,10 @@
 import contextlib
 import json
 import logging
+import os
 import re
 import shutil
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -19,7 +21,8 @@ from openworld_harness import tools, utils
 GIT_TIMEOUT_SEC = 600
 EXPORT_TIMEOUT_SEC = 900
 # Sandbox staging directory of an export (export_submission.sh).
-EXPORT_SANDBOX_DIR = "/tmp/proximus/export"
+# Under a root-only parent, never /tmp/proximus, which the agent user owns.
+EXPORT_SANDBOX_DIR = "/var/lib/proximus/export"
 # Harness git writes loose objects uncompressed: zlib was most of the time of
 # staging large incompressible outputs (a 3.4 GB checkpoint took 4.7 min per
 # submit). Halves `git add` time on such files; the model's own git and gc are
@@ -35,6 +38,12 @@ STAGE_RESERVE_SEC = 60
 MIN_STAGE_TIMEOUT_SEC = 30
 RESTORE_TIMEOUT_SEC = 300
 _FULL_COMMIT_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def _create_in(dir_fd: int, name: str):
+    """A new file ``name`` in ``dir_fd``, opened for writing; refuses an existing one."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    return os.fdopen(os.open(name, flags, 0o644, dir_fd=dir_fd), "wb")
 
 
 @dataclass
@@ -340,6 +349,29 @@ class Submissions:
         partial = dest.with_name(dest.name + ".partial")
         shutil.rmtree(partial, ignore_errors=True)
         partial.mkdir(parents=True)
+        # dest can sit in a directory bind-mounted into the sandbox, so downloads
+        # land in a host-only directory and are copied in through partial's fd,
+        # never through a path the agent could swap for a symlink.
+        partial_fd = os.open(partial, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        staging = Path(tempfile.mkdtemp(prefix="proximus-export-"))
+        try:
+            return await self._export_into(
+                commit, dest, max_mb, manifest, partial, partial_fd, staging
+            )
+        finally:
+            os.close(partial_fd)
+            shutil.rmtree(staging, ignore_errors=True)
+
+    async def _export_into(
+        self,
+        commit: str,
+        dest: Path,
+        max_mb: int | None,
+        manifest: dict[str, Any],
+        partial: Path,
+        partial_fd: int,
+        staging: Path,
+    ) -> dict[str, Any]:
         started = time.monotonic()
         sandbox_alive = True
         try:
@@ -366,8 +398,13 @@ class Submissions:
                         manifest["base"] = value
                 for name in ("sub.tar", "deleted.z"):
                     await self._environment.download_file(
-                        f"{EXPORT_SANDBOX_DIR}/{name}", partial / name
+                        f"{EXPORT_SANDBOX_DIR}/{name}", staging / name
                     )
+                    with (
+                        (staging / name).open("rb") as src,
+                        _create_in(partial_fd, name) as out,
+                    ):
+                        shutil.copyfileobj(src, out)
                 manifest["ok"] = True
         except Exception as e:
             try:
@@ -392,9 +429,11 @@ class Submissions:
                     )
         if not manifest["ok"]:
             for name in ("sub.tar", "deleted.z"):
-                (partial / name).unlink(missing_ok=True)
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=partial_fd)
         manifest["export_sec"] = self._since(started)
-        (partial / "manifest.json").write_text(json.dumps(manifest, indent=2))
+        with _create_in(partial_fd, "manifest.json") as out:
+            out.write(json.dumps(manifest, indent=2).encode())
         shutil.rmtree(dest, ignore_errors=True)
         partial.replace(dest)
         return manifest

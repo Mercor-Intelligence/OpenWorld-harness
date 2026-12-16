@@ -11,7 +11,7 @@
 #
 # Prints:  sid=<sid> | sid=none (no session file, or an unusable one)
 #          killed=<n>
-#          rc=<exit code of the command itself, empty when it never finished>
+#          rc=   (always empty: root never opens the .rc; tools.ToolExecutor._recorded_rc reads it)
 #          survivor=<pid> <state> <comm>   (one line per process still there)
 
 # This runs as root, but the files are written by the command's own user in a
@@ -25,7 +25,9 @@ if [ -f "$fg_dir/$token.sid" ] && [ ! -L "$fg_dir/$token.sid" ]; then
     owner=${3:-}
 fi
 sid=$(cat "$fg_dir/$token.sid" 2>/dev/null)
-rc=$(cat "$fg_dir/$token.rc" 2>/dev/null)
+# Root never opens the .rc, a file the command's user controls: the harness reads
+# it as that user first (tools.ToolExecutor._kill_session).
+rc=
 rm -f "$fg_dir/$token.sid" "$fg_dir/$token.rc" 2>/dev/null
 for value in "$sid" "$owner"; do
     case "$value" in

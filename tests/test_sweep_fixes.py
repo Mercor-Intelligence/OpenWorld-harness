@@ -16,6 +16,7 @@
 import asyncio
 import json
 import logging
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -360,7 +361,9 @@ async def test_the_newest_recorded_submission_is_exported(tmp_path, monkeypatch)
     )
     # The newest recorded submission is the one on disk.
     assert manifest["index"] == 2 and env.exports[-1] == manifest["commit"]
-    assert (winner / "sub.tar").read_text() == "copy of /tmp/proximus/export/sub.tar"
+    assert (winner / "sub.tar").read_text() == (
+        f"copy of {submissions_mod.EXPORT_SANDBOX_DIR}/sub.tar"
+    )
     assert not (tmp_path / "logs" / "winner.partial").exists()
     assert not any(
         "could NOT be saved" in str(m["content"]) for m in read_messages(agent)
@@ -525,6 +528,46 @@ async def test_export_rebuilds_the_submission_in_a_fresh_image(real_repo, tmp_pa
     }
     assert (tmp_path / "rebuilt" / "run.sh").stat().st_mode & 0o111
     assert not (tmp_path / "sandbox-export").exists()  # cleaned up in the sandbox
+
+
+async def test_export_refuses_a_staging_parent_others_can_write(
+    real_repo, tmp_path, monkeypatch
+):
+    # Root writes under the staging dir: in a parent the agent user can write, it
+    # could swap that dir for one whose files are symlinks.
+    repo, home, subs = real_repo
+    await subs.ensure_git()
+    (repo / "main.py").write_text("print('v2')\n")
+    submission = await subs.submit("")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    monkeypatch.setattr(submissions_mod, "EXPORT_SANDBOX_DIR", str(shared / "export"))
+    manifest = await subs.export(1, submission.hash, tmp_path / "winner", None)
+    assert manifest["ok"] is False
+    assert "not private" in manifest["reason"]
+
+
+async def test_export_never_writes_through_a_planted_symlink(real_repo, tmp_path):
+    # winner.partial can sit in a directory bind-mounted into the sandbox.
+    repo, home, subs = real_repo
+    await subs.ensure_git()
+    (repo / "main.py").write_text("print('v2')\n")
+    submission = await subs.submit("")
+    victim = tmp_path / "victim"
+    victim.write_text("host file")
+    download = subs._environment.download_file
+
+    async def plant_then_download(source_path, target_path):
+        link = tmp_path / "winner.partial" / "sub.tar"
+        if not link.is_symlink():
+            os.symlink(victim, link)
+        await download(source_path, target_path)
+
+    subs._environment.download_file = plant_then_download
+    manifest = await subs.export(1, submission.hash, tmp_path / "winner", None)
+    assert manifest["ok"] is False
+    assert victim.read_text() == "host file"
 
 
 async def test_export_over_the_limit_is_refused(real_repo, tmp_path):
