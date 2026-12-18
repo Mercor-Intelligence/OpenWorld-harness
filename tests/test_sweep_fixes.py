@@ -570,6 +570,58 @@ async def test_export_never_writes_through_a_planted_symlink(real_repo, tmp_path
     assert victim.read_text() == "host file"
 
 
+async def test_a_planted_manifest_does_not_break_a_successful_export(
+    real_repo, tmp_path
+):
+    # The agent can plant a name in the bind-mounted winner.partial during the
+    # export. A planted manifest.json must not fail the finalizing write (nor
+    # discard the export): it is removed and the real manifest is written.
+    repo, home, subs = real_repo
+    await subs.ensure_git()
+    (repo / "main.py").write_text("print('v2')\n")
+    submission = await subs.submit("")
+    download = subs._environment.download_file
+
+    async def plant_then_download(source_path, target_path):
+        planted = tmp_path / "winner.partial" / "manifest.json"
+        if not planted.exists():
+            planted.write_text("planted")
+        await download(source_path, target_path)
+
+    subs._environment.download_file = plant_then_download
+    manifest = await subs.export(1, submission.hash, tmp_path / "winner", None)
+    assert manifest["ok"] is True
+    written = json.loads((tmp_path / "winner" / "manifest.json").read_text())
+    assert written["commit"] == submission.hash
+    assert (tmp_path / "winner" / "sub.tar").exists()
+
+
+async def test_a_failed_export_discards_a_planted_directory(real_repo, tmp_path):
+    # A directory planted at a submission name fails the copy (export not ok);
+    # the failed-export cleanup must remove it and still leave the manifest,
+    # not raise EISDIR on a bare unlink.
+    repo, home, subs = real_repo
+    await subs.ensure_git()
+    (repo / "main.py").write_text("print('v2')\n")
+    submission = await subs.submit("")
+    download = subs._environment.download_file
+
+    async def plant_then_download(source_path, target_path):
+        planted = tmp_path / "winner.partial" / "sub.tar"
+        if not planted.is_dir():
+            planted.mkdir()
+            (planted / "x").write_text("agent")
+        await download(source_path, target_path)
+
+    subs._environment.download_file = plant_then_download
+    manifest = await subs.export(1, submission.hash, tmp_path / "winner", None)
+    assert manifest["ok"] is False
+    assert (
+        json.loads((tmp_path / "winner" / "manifest.json").read_text())["ok"] is False
+    )
+    assert not (tmp_path / "winner" / "sub.tar").exists()
+
+
 async def test_export_over_the_limit_is_refused(real_repo, tmp_path):
     repo, home, subs = real_repo
     await subs.ensure_git()

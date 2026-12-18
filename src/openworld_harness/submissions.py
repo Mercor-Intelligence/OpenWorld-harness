@@ -40,8 +40,33 @@ RESTORE_TIMEOUT_SEC = 300
 _FULL_COMMIT_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
 
+def _discard_in(dir_fd: int, name: str) -> None:
+    """Remove ``name`` in ``dir_fd`` -- a file, a symlink, or a directory tree --
+    without ever following a symlink, and tolerating its absence. The agent can
+    plant a name in the bind-mounted logs dir (a file or dir called ``sub.tar``,
+    ``deleted.z`` or ``manifest.json``); finalization removes it before writing
+    so a plant cannot turn a finished export into an exception."""
+    try:
+        os.unlink(name, dir_fd=dir_fd)  # a regular file or a symlink, not followed
+        return
+    except FileNotFoundError:
+        return
+    except (IsADirectoryError, PermissionError):
+        pass  # a directory: EISDIR on Linux, EPERM on macOS
+    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        for entry in os.listdir(sub_fd):
+            _discard_in(sub_fd, entry)
+    finally:
+        os.close(sub_fd)
+    os.rmdir(name, dir_fd=dir_fd)
+
+
 def _create_in(dir_fd: int, name: str):
-    """A new file ``name`` in ``dir_fd``, opened for writing; refuses an existing one."""
+    """A new file ``name`` in ``dir_fd``, opened for writing; refuses an existing one.
+    O_EXCL|O_NOFOLLOW: a name the agent planted (a file or a symlink) fails the create
+    rather than being written through -- the download copies rely on this to refuse an
+    export when a submission file was planted. Finalization discards plants first."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     return os.fdopen(os.open(name, flags, 0o644, dir_fd=dir_fd), "wb")
 
@@ -428,10 +453,16 @@ class Submissions:
                         f"rm -rf {EXPORT_SANDBOX_DIR}", timeout_sec=60, user="root"
                     )
         if not manifest["ok"]:
+            # A failed export leaves only its manifest. Discard any half-written
+            # file and any name the agent planted here (a dir named sub.tar would
+            # make a bare unlink raise); _discard_in follows no symlink.
             for name in ("sub.tar", "deleted.z"):
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(name, dir_fd=partial_fd)
+                _discard_in(partial_fd, name)
         manifest["export_sec"] = self._since(started)
+        # The agent can plant manifest.json during the export exec; discard it so
+        # the finalizing write always lands and never turns a done export into an
+        # exception (a planted file or dir here would otherwise fail the create).
+        _discard_in(partial_fd, "manifest.json")
         with _create_in(partial_fd, "manifest.json") as out:
             out.write(json.dumps(manifest, indent=2).encode())
         shutil.rmtree(dest, ignore_errors=True)
