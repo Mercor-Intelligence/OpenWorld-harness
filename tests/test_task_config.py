@@ -154,6 +154,21 @@ def test_defaults_are_the_lowest_layer(tmp_path):
             "llm_call_kwargs.base_url",
         ),
         ('llm_call_kwargs = { api_key = "x" }', "llm_call_kwargs.api_key"),
+        # Not a denylist: every key LiteLLM could read as an endpoint or a
+        # credential is refused, named or not.
+        ('llm_call_kwargs = { model = "openai/x" }', "llm_call_kwargs.model"),
+        (
+            'llm_call_kwargs = { extra_headers = { x-api-key = "y" } }',
+            "llm_call_kwargs.extra_headers",
+        ),
+        (
+            'llm_call_kwargs = { vertex_credentials = "/root/.config/gcloud" }',
+            "llm_call_kwargs.vertex_credentials",
+        ),
+        (
+            'llm_call_kwargs = { aws_secret_access_key = "z" }',
+            "llm_call_kwargs.aws_secret_access_key",
+        ),
     ],
 )
 def test_a_task_table_cannot_pick_the_models_key_or_server(tmp_path, line, named):
@@ -174,3 +189,18 @@ def test_prompt_template_path_must_stay_inside_the_task(tmp_path, template):
     text = f'[agent.openworld]\nprompt_template_path = "{template}"\n'
     with pytest.raises(ValueError, match="not a path inside the task directory"):
         task_agent_kwargs(task(root, text), "m")
+
+
+def test_a_task_table_may_shape_the_request(tmp_path):
+    text = (
+        "[agent.openworld]\n"
+        "llm_call_kwargs = { temperature = 0.2, max_tokens = 4096, "
+        'reasoning_effort = "high", extra_body = { a = 1 } }\n'
+    )
+    kwargs = task_agent_kwargs(task(tmp_path, text), "m")
+    assert kwargs["llm_call_kwargs"] == {
+        "temperature": 0.2,
+        "max_tokens": 4096,
+        "reasoning_effort": "high",
+        "extra_body": {"a": 1},
+    }

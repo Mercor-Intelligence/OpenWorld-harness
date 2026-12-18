@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import time
@@ -40,35 +41,77 @@ RESTORE_TIMEOUT_SEC = 300
 _FULL_COMMIT_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
 
-def _discard_in(dir_fd: int, name: str) -> None:
-    """Remove ``name`` in ``dir_fd`` -- a file, a symlink, or a directory tree --
-    without ever following a symlink, and tolerating its absence. The agent can
-    plant a name in the bind-mounted logs dir (a file or dir called ``sub.tar``,
-    ``deleted.z`` or ``manifest.json``); finalization removes it before writing
-    so a plant cannot turn a finished export into an exception."""
-    try:
-        os.unlink(name, dir_fd=dir_fd)  # a regular file or a symlink, not followed
-        return
-    except FileNotFoundError:
-        return
-    except (IsADirectoryError, PermissionError):
-        pass  # a directory: EISDIR on Linux, EPERM on macOS
-    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-    try:
-        for entry in os.listdir(sub_fd):
-            _discard_in(sub_fd, entry)
-    finally:
-        os.close(sub_fd)
-    os.rmdir(name, dir_fd=dir_fd)
+# Files of an export, besides its manifest.
+EXPORT_FILES = ("sub.tar", "deleted.z")
 
 
 def _create_in(dir_fd: int, name: str):
     """A new file ``name`` in ``dir_fd``, opened for writing; refuses an existing one.
-    O_EXCL|O_NOFOLLOW: a name the agent planted (a file or a symlink) fails the create
-    rather than being written through -- the download copies rely on this to refuse an
-    export when a submission file was planted. Finalization discards plants first."""
+    O_EXCL|O_NOFOLLOW: a name planted there (a file or a symlink) fails the create
+    rather than being written through."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     return os.fdopen(os.open(name, flags, 0o644, dir_fd=dir_fd), "wb")
+
+
+def _write_export(
+    parent: Path, prefix: str, files: dict[str, Path], manifest: bytes
+) -> Path:
+    """A new directory in ``parent`` holding copies of ``files`` and
+    ``manifest.json``. It is made fresh (mkdtemp: unpredictable name, mode 0700),
+    and every file is created through its fd with O_EXCL|O_NOFOLLOW, so nothing
+    planted beside it in ``parent`` is ever written through or in the way."""
+    built = Path(tempfile.mkdtemp(dir=parent, prefix=prefix))
+    try:
+        fd = os.open(built, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for name, source in files.items():
+                with source.open("rb") as src, _create_in(fd, name) as out:
+                    shutil.copyfileobj(src, out)
+            with _create_in(fd, "manifest.json") as out:
+                out.write(manifest)
+            os.fchmod(fd, 0o755)  # through the fd, not a path the agent could swap
+        finally:
+            os.close(fd)
+    except BaseException:
+        shutil.rmtree(built, ignore_errors=True)
+        raise
+    return built
+
+
+def _install(built: Path, dest: Path) -> None:
+    """Make ``built`` the directory at ``dest``. Whatever is at ``dest`` -- the
+    previous export, or a file, symlink or tree planted there, removable or not
+    -- is first renamed aside (a rename in the same parent never follows a link
+    or looks inside), then removed as far as it can be. A name planted at
+    ``dest`` again between the two renames is moved aside the same way."""
+    try:
+        for attempt in range(3):
+            aside = None
+            if os.path.lexists(dest):
+                aside = dest.with_name(f".{dest.name}.old-{secrets.token_hex(8)}")
+                os.rename(dest, aside)
+            try:
+                os.rename(built, dest)
+            except OSError:
+                if attempt == 2:
+                    raise
+                continue
+            finally:
+                if aside is not None:
+                    _remove(aside)
+            return
+    except BaseException:
+        shutil.rmtree(built, ignore_errors=True)
+        raise
+
+
+def _remove(path: Path) -> None:
+    """Remove ``path`` as far as it can be, following no symlink."""
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        with contextlib.suppress(OSError):
+            path.unlink()
 
 
 @dataclass
@@ -371,20 +414,14 @@ class Submissions:
             "ok": False,
             "started_elapsed_sec": round(self._elapsed_sec(), 1),
         }
-        partial = dest.with_name(dest.name + ".partial")
-        shutil.rmtree(partial, ignore_errors=True)
-        partial.mkdir(parents=True)
-        # dest can sit in a directory bind-mounted into the sandbox, so downloads
-        # land in a host-only directory and are copied in through partial's fd,
-        # never through a path the agent could swap for a symlink.
-        partial_fd = os.open(partial, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        # dest can sit in a directory bind-mounted into the sandbox: downloads
+        # land in a host-only directory, and the export is assembled in a fresh
+        # one beside dest (_write_export), never in a fixed path the agent can
+        # plant names in.
         staging = Path(tempfile.mkdtemp(prefix="proximus-export-"))
         try:
-            return await self._export_into(
-                commit, dest, max_mb, manifest, partial, partial_fd, staging
-            )
+            return await self._export_into(commit, dest, max_mb, manifest, staging)
         finally:
-            os.close(partial_fd)
             shutil.rmtree(staging, ignore_errors=True)
 
     async def _export_into(
@@ -393,8 +430,6 @@ class Submissions:
         dest: Path,
         max_mb: int | None,
         manifest: dict[str, Any],
-        partial: Path,
-        partial_fd: int,
         staging: Path,
     ) -> dict[str, Any]:
         started = time.monotonic()
@@ -421,15 +456,10 @@ class Submissions:
                         manifest[key] = int(value) if value.isdigit() else value
                     elif key == "base":
                         manifest["base"] = value
-                for name in ("sub.tar", "deleted.z"):
+                for name in EXPORT_FILES:
                     await self._environment.download_file(
                         f"{EXPORT_SANDBOX_DIR}/{name}", staging / name
                     )
-                    with (
-                        (staging / name).open("rb") as src,
-                        _create_in(partial_fd, name) as out,
-                    ):
-                        shutil.copyfileobj(src, out)
                 manifest["ok"] = True
         except Exception as e:
             try:
@@ -438,13 +468,11 @@ class Submissions:
                 tools.raise_if_environment_gone(e)
             except tools.EnvironmentGoneError:
                 sandbox_alive = False
-                shutil.rmtree(partial, ignore_errors=True)
                 raise
             manifest["reason"] = f"{type(e).__name__}: {e}"[:300]
         except BaseException:
-            # Cancelled (the run is ending): no partial copy, no sandbox calls.
+            # Cancelled (the run is ending): no export written, no sandbox calls.
             sandbox_alive = False
-            shutil.rmtree(partial, ignore_errors=True)
             raise
         finally:
             if sandbox_alive:
@@ -452,21 +480,27 @@ class Submissions:
                     await self._environment.exec(
                         f"rm -rf {EXPORT_SANDBOX_DIR}", timeout_sec=60, user="root"
                     )
-        if not manifest["ok"]:
-            # A failed export leaves only its manifest. Discard any half-written
-            # file and any name the agent planted here (a dir named sub.tar would
-            # make a bare unlink raise); _discard_in follows no symlink.
-            for name in ("sub.tar", "deleted.z"):
-                _discard_in(partial_fd, name)
         manifest["export_sec"] = self._since(started)
-        # The agent can plant manifest.json during the export exec; discard it so
-        # the finalizing write always lands and never turns a done export into an
-        # exception (a planted file or dir here would otherwise fail the create).
-        _discard_in(partial_fd, "manifest.json")
-        with _create_in(partial_fd, "manifest.json") as out:
-            out.write(json.dumps(manifest, indent=2).encode())
-        shutil.rmtree(dest, ignore_errors=True)
-        partial.replace(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        prefix = f".{dest.name}.new-"
+        files = (
+            {name: staging / name for name in EXPORT_FILES} if manifest["ok"] else {}
+        )
+        try:
+            built = _write_export(
+                dest.parent, prefix, files, json.dumps(manifest, indent=2).encode()
+            )
+        except OSError as e:
+            if not files:
+                raise
+            # Only a name planted in the fresh directory gets here. Leave a failed
+            # export's manifest instead, so dest still describes this attempt.
+            manifest["ok"] = False
+            manifest["reason"] = f"{type(e).__name__}: {e}"[:300]
+            built = _write_export(
+                dest.parent, prefix, {}, json.dumps(manifest, indent=2).encode()
+            )
+        _install(built, dest)
         return manifest
 
     async def restore_winner(self) -> bool:

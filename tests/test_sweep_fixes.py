@@ -364,7 +364,7 @@ async def test_the_newest_recorded_submission_is_exported(tmp_path, monkeypatch)
     assert (winner / "sub.tar").read_text() == (
         f"copy of {submissions_mod.EXPORT_SANDBOX_DIR}/sub.tar"
     )
-    assert not (tmp_path / "logs" / "winner.partial").exists()
+    assert leftovers(tmp_path / "logs") == []
     assert not any(
         "could NOT be saved" in str(m["content"]) for m in read_messages(agent)
     )
@@ -444,7 +444,7 @@ async def test_a_dead_sandbox_does_not_wait_for_an_export(tmp_path, monkeypatch)
     assert (context.metadata or {})["ended_by"] == "sandbox_death"
     assert agent._export_task is not None and agent._export_task.cancelled()
     assert not (agent.logs_dir / "winner").exists()
-    assert not (agent.logs_dir / "winner.partial").exists()
+    assert leftovers(agent.logs_dir) == []
 
 
 @pytest.fixture
@@ -548,8 +548,22 @@ async def test_export_refuses_a_staging_parent_others_can_write(
     assert "not private" in manifest["reason"]
 
 
+def leftovers(logs: Path) -> list[str]:
+    """Build and set-aside directories an export left beside its dest."""
+    return sorted(p.name for p in logs.iterdir() if p.name.startswith(".winner."))
+
+
+def unlock(path: Path) -> None:
+    """Make a planted locked tree removable again, so tmp_path cleans up."""
+    for p in [path, *path.rglob("*")]:
+        if p.is_dir() and not p.is_symlink():
+            p.chmod(0o755)
+
+
 async def test_export_never_writes_through_a_planted_symlink(real_repo, tmp_path):
-    # winner.partial can sit in a directory bind-mounted into the sandbox.
+    # dest (and the old winner.partial) can sit in a directory bind-mounted into
+    # the sandbox: symlinks the agent plants there are replaced, never written
+    # through.
     repo, home, subs = real_repo
     await subs.ensure_git()
     (repo / "main.py").write_text("print('v2')\n")
@@ -559,67 +573,113 @@ async def test_export_never_writes_through_a_planted_symlink(real_repo, tmp_path
     download = subs._environment.download_file
 
     async def plant_then_download(source_path, target_path):
-        link = tmp_path / "winner.partial" / "sub.tar"
-        if not link.is_symlink():
-            os.symlink(victim, link)
-        await download(source_path, target_path)
-
-    subs._environment.download_file = plant_then_download
-    manifest = await subs.export(1, submission.hash, tmp_path / "winner", None)
-    assert manifest["ok"] is False
-    assert victim.read_text() == "host file"
-
-
-async def test_a_planted_manifest_does_not_break_a_successful_export(
-    real_repo, tmp_path
-):
-    # The agent can plant a name in the bind-mounted winner.partial during the
-    # export. A planted manifest.json must not fail the finalizing write (nor
-    # discard the export): it is removed and the real manifest is written.
-    repo, home, subs = real_repo
-    await subs.ensure_git()
-    (repo / "main.py").write_text("print('v2')\n")
-    submission = await subs.submit("")
-    download = subs._environment.download_file
-
-    async def plant_then_download(source_path, target_path):
-        planted = tmp_path / "winner.partial" / "manifest.json"
-        if not planted.exists():
-            planted.write_text("planted")
+        for planted in (tmp_path / "winner", tmp_path / "winner.partial"):
+            planted.mkdir(exist_ok=True)
+            for name in ("sub.tar", "deleted.z", "manifest.json"):
+                if not (planted / name).is_symlink():
+                    os.symlink(victim, planted / name)
         await download(source_path, target_path)
 
     subs._environment.download_file = plant_then_download
     manifest = await subs.export(1, submission.hash, tmp_path / "winner", None)
     assert manifest["ok"] is True
-    written = json.loads((tmp_path / "winner" / "manifest.json").read_text())
-    assert written["commit"] == submission.hash
-    assert (tmp_path / "winner" / "sub.tar").exists()
+    assert victim.read_text() == "host file"
+    for name in ("sub.tar", "deleted.z", "manifest.json"):
+        written = tmp_path / "winner" / name
+        assert written.is_file() and not written.is_symlink()
+    assert leftovers(tmp_path) == []
 
 
-async def test_a_failed_export_discards_a_planted_directory(real_repo, tmp_path):
-    # A directory planted at a submission name fails the copy (export not ok);
-    # the failed-export cleanup must remove it and still leave the manifest,
-    # not raise EISDIR on a bare unlink.
+async def test_a_symlinked_dest_is_replaced_not_followed(real_repo, tmp_path):
+    repo, home, subs = real_repo
+    await subs.ensure_git()
+    (repo / "main.py").write_text("print('v2')\n")
+    submission = await subs.submit("")
+    victim_dir = tmp_path / "victim-dir"
+    victim_dir.mkdir()
+    (victim_dir / "keep").write_text("host file")
+    os.symlink(victim_dir, tmp_path / "winner")
+    manifest = await subs.export(1, submission.hash, tmp_path / "winner", None)
+    assert manifest["ok"] is True
+    assert not (tmp_path / "winner").is_symlink()
+    assert (tmp_path / "winner" / "sub.tar").is_file()
+    assert sorted(p.name for p in victim_dir.iterdir()) == ["keep"]
+
+
+async def test_a_planted_locked_tree_does_not_break_the_export(real_repo, tmp_path):
+    # The agent can plant a tree it locks (chmod 000, or root-owned files a
+    # non-root host cannot remove) at any name in the old winner. The export
+    # still lands, and dest describes it.
     repo, home, subs = real_repo
     await subs.ensure_git()
     (repo / "main.py").write_text("print('v2')\n")
     submission = await subs.submit("")
     download = subs._environment.download_file
+    old = tmp_path / "winner"
 
     async def plant_then_download(source_path, target_path):
-        planted = tmp_path / "winner.partial" / "sub.tar"
-        if not planted.is_dir():
-            planted.mkdir()
-            (planted / "x").write_text("agent")
+        if not (old / "manifest.json").exists():
+            old.mkdir(exist_ok=True)
+            for name in ("manifest.json", "sub.tar"):
+                locked = old / name
+                (locked / "inner").mkdir(parents=True)
+                (locked / "inner" / "x").write_text("agent")
+                (locked / "inner").chmod(0o000)
+                locked.chmod(0o500)
         await download(source_path, target_path)
 
     subs._environment.download_file = plant_then_download
+    try:
+        manifest = await subs.export(1, submission.hash, old, None)
+        assert manifest["ok"] is True
+        written = json.loads((old / "manifest.json").read_text())
+        assert written["commit"] == submission.hash and written["ok"] is True
+        assert (old / "sub.tar").is_file()
+    finally:
+        unlock(tmp_path)
+
+
+async def test_a_failed_export_replaces_the_old_winner(real_repo, tmp_path):
+    # A failed export leaves only its manifest, even over a winner holding a
+    # locked tree the agent planted.
+    repo, home, subs = real_repo
+    await subs.ensure_git()
+    (repo / "big.bin").write_bytes(b"\1" * (2 * 1024 * 1024))
+    submission = await subs.submit("")
+    old = tmp_path / "winner"
+    locked = old / "sub.tar"
+    (locked / "inner").mkdir(parents=True)
+    (locked / "inner").chmod(0o000)
+    try:
+        manifest = await subs.export(1, submission.hash, old, 1)
+        assert manifest["ok"] is False
+        assert sorted(p.name for p in old.iterdir()) == ["manifest.json"]
+        assert json.loads((old / "manifest.json").read_text())["ok"] is False
+    finally:
+        unlock(tmp_path)
+
+
+async def test_a_name_planted_in_the_new_export_leaves_a_failed_manifest(
+    real_repo, tmp_path, monkeypatch
+):
+    # Only a name planted in the fresh export directory can fail a copy; dest
+    # must still describe this attempt, as a failed export.
+    repo, home, subs = real_repo
+    await subs.ensure_git()
+    (repo / "main.py").write_text("print('v2')\n")
+    submission = await subs.submit("")
+    real_create = submissions_mod._create_in
+
+    def planted_create(dir_fd, name):
+        if name == "sub.tar":
+            os.symlink("/etc/passwd", name, dir_fd=dir_fd)
+        return real_create(dir_fd, name)
+
+    monkeypatch.setattr(submissions_mod, "_create_in", planted_create)
     manifest = await subs.export(1, submission.hash, tmp_path / "winner", None)
-    assert manifest["ok"] is False
-    assert (
-        json.loads((tmp_path / "winner" / "manifest.json").read_text())["ok"] is False
-    )
-    assert not (tmp_path / "winner" / "sub.tar").exists()
+    assert manifest["ok"] is False and "FileExistsError" in manifest["reason"]
+    assert sorted(p.name for p in (tmp_path / "winner").iterdir()) == ["manifest.json"]
+    assert leftovers(tmp_path) == []
 
 
 async def test_export_over_the_limit_is_refused(real_repo, tmp_path):

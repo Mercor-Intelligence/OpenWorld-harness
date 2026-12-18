@@ -31,8 +31,8 @@ from pathlib import Path
 from typing import Any
 
 from openworld_harness.config import (
-    RUN_ONLY_LLM_CALL_KWARGS,
     RUN_ONLY_OPTIONS,
+    TASK_LLM_CALL_KWARGS,
     WEB_OPTION_PREFIX,
     OpenWorldConfig,
 )
@@ -127,7 +127,7 @@ def task_agent_kwargs(
             run_only += sorted(
                 f"llm_call_kwargs.{key}"
                 for key in call_kwargs
-                if key in RUN_ONLY_LLM_CALL_KWARGS
+                if key not in TASK_LLM_CALL_KWARGS
             )
         if run_only:
             # Whether a run may search the web, and as of when, which host
