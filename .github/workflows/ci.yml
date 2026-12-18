@@ -13,8 +13,21 @@ concurrency:
 
 jobs:
   quality:
-    runs-on: ubuntu-latest
+    runs-on:
+      group: gh-hosted-vnet
+      labels: ubuntu-24.04-vnet
     steps:
+      - name: Package firewall
+        # INC-787: vnet runners reach PyPI/npm only through the Mercor package firewall.
+        working-directory: ${{ runner.temp }}
+        env:
+          GATE: ${{ secrets.SOCKET_FIREWALL_GATE_TOKEN }}
+        run: |
+          test -n "$GATE" || { echo "::error::SOCKET_FIREWALL_GATE_TOKEN is empty"; exit 1; }
+          touch ~/.npmrc && sed -i '/^registry=/d' ~/.npmrc
+          printf 'registry=https://firewall.mercor.com/npm/\n//firewall.mercor.com/npm/:_authToken=%s\n' "$GATE" >> ~/.npmrc
+          printf 'machine firewall.mercor.com login mercor password %s\n' "$GATE" >> ~/.netrc && chmod 600 ~/.netrc
+          printf 'PIP_INDEX_URL=https://firewall.mercor.com/pypi/simple/\nUV_DEFAULT_INDEX=https://firewall.mercor.com/pypi/simple/\n' >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
@@ -25,8 +38,21 @@ jobs:
       - run: uv run --locked ruff format --check src tests scripts examples
 
   tests:
-    runs-on: ubuntu-latest
+    runs-on:
+      group: gh-hosted-vnet
+      labels: ubuntu-24.04-vnet
     steps:
+      - name: Package firewall
+        # INC-787: vnet runners reach PyPI/npm only through the Mercor package firewall.
+        working-directory: ${{ runner.temp }}
+        env:
+          GATE: ${{ secrets.SOCKET_FIREWALL_GATE_TOKEN }}
+        run: |
+          test -n "$GATE" || { echo "::error::SOCKET_FIREWALL_GATE_TOKEN is empty"; exit 1; }
+          touch ~/.npmrc && sed -i '/^registry=/d' ~/.npmrc
+          printf 'registry=https://firewall.mercor.com/npm/\n//firewall.mercor.com/npm/:_authToken=%s\n' "$GATE" >> ~/.npmrc
+          printf 'machine firewall.mercor.com login mercor password %s\n' "$GATE" >> ~/.netrc && chmod 600 ~/.netrc
+          printf 'PIP_INDEX_URL=https://firewall.mercor.com/pypi/simple/\nUV_DEFAULT_INDEX=https://firewall.mercor.com/pypi/simple/\n' >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
@@ -42,7 +68,9 @@ jobs:
   static-git:
     # Builds the static git for `static_git_path` (scripts/build-static-git.sh) and runs the
     # git operations the harness performs in base images that ship no git.
-    runs-on: ubuntu-latest
+    runs-on:
+      group: gh-hosted-vnet
+      labels: ubuntu-24.04-vnet
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -62,9 +90,22 @@ jobs:
   lock:
     # Fails when uv.lock is stale, and uploads a regenerated one as the
     # `uv-lock` artifact (uv cannot reach PyPI from every dev box).
-    runs-on: ubuntu-latest
+    runs-on:
+      group: gh-hosted-vnet
+      labels: ubuntu-24.04-vnet
     timeout-minutes: 10
     steps:
+      - name: Package firewall
+        # INC-787: vnet runners reach PyPI/npm only through the Mercor package firewall.
+        working-directory: ${{ runner.temp }}
+        env:
+          GATE: ${{ secrets.SOCKET_FIREWALL_GATE_TOKEN }}
+        run: |
+          test -n "$GATE" || { echo "::error::SOCKET_FIREWALL_GATE_TOKEN is empty"; exit 1; }
+          touch ~/.npmrc && sed -i '/^registry=/d' ~/.npmrc
+          printf 'registry=https://firewall.mercor.com/npm/\n//firewall.mercor.com/npm/:_authToken=%s\n' "$GATE" >> ~/.npmrc
+          printf 'machine firewall.mercor.com login mercor password %s\n' "$GATE" >> ~/.netrc && chmod 600 ~/.netrc
+          printf 'PIP_INDEX_URL=https://firewall.mercor.com/pypi/simple/\nUV_DEFAULT_INDEX=https://firewall.mercor.com/pypi/simple/\n' >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
