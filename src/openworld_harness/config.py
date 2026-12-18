@@ -11,8 +11,37 @@ from pydantic import ConfigDict, Field, field_validator, model_validator
 BUDGET_MARGIN_SEC = 120
 # Options of the web tools (OpenWorldConfig.web_*).
 WEB_OPTION_PREFIX = "web_"
-# Host paths, which a task table may not set (nor the web options).
-RUN_ONLY_OPTIONS = frozenset({"static_git_path"})
+# Host paths and the model's credentials and endpoint, which a task table may
+# not set (nor the web options): a task naming both would send a runner secret
+# to a server of its choosing.
+RUN_ONLY_OPTIONS = frozenset({"static_git_path", "api_key_env", "api_base"})
+# The only llm_call_kwargs keys a task table may set: request-shaping
+# parameters. LiteLLM reads many other keys as an endpoint or a credential
+# (model, extra_headers, vertex_credentials, aws_*, ...), so anything not
+# listed here is a run option, passed as an override.
+TASK_LLM_CALL_KWARGS = frozenset(
+    {
+        "extra_body",
+        "frequency_penalty",
+        "max_completion_tokens",
+        "max_tokens",
+        "output_config",
+        "parallel_tool_calls",
+        "presence_penalty",
+        "reasoning",
+        "reasoning_effort",
+        "seed",
+        "stop",
+        "stream",
+        "temperature",
+        "thinking",
+        "timeout",
+        "tool_choice",
+        "top_k",
+        "top_p",
+        "verbosity",
+    }
+)
 
 
 class ProximusConfig(AgentOptions):

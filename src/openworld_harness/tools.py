@@ -115,6 +115,8 @@ def raise_if_environment_gone(error: Exception) -> None:
 MAX_CONSECUTIVE_EXEC_FAILURES = 5
 LIVENESS_PROBE_TIMEOUT_SEC = 60
 KILL_SESSION_TIMEOUT_SEC = 60
+# Reading the .rc is one tiny command; a hung sandbox should not double the cleanup wait.
+RECORDED_RC_TIMEOUT_SEC = 10
 
 # Fixed executor limits. Command timeouts are additionally capped at the
 # remaining time budget minus BUDGET_MARGIN_SEC, so the loop regains control
@@ -405,7 +407,7 @@ def parse_kill_session(stdout: str) -> TimeoutCleanup:
         elif key == "killed" and value.isdigit():
             cleanup.killed = int(value)
         elif key == "rc":
-            cleanup.rc = value or None
+            cleanup.rc = value if value.isdigit() and len(value) <= 3 else None
         elif key == "survivor" and value:
             assert cleanup.survivors is not None
             cleanup.survivors.append(value)
@@ -575,6 +577,9 @@ class ToolExecutor:
     async def _kill_session(self, token: str | None) -> TimeoutCleanup:
         if token is None:
             return TimeoutCleanup()
+        # Read as the command's own user, so root never opens a file that user controls;
+        # before the sweep, whose SIGKILL a surviving wrapper would record as 137.
+        rc = await self._recorded_rc(token)
         command = (
             f"fg_dir={shlex.quote(self._fg_dir)}; token={token};\n"
             f"{utils.read_script('kill_session.sh')}"
@@ -587,7 +592,23 @@ class ToolExecutor:
             raise_if_environment_gone(e)
             return TimeoutCleanup(attempted=True, error=f"{type(e).__name__}: {e}")
         raise_if_exec_result_gone(result)
-        return parse_kill_session(str(result.stdout or ""))
+        cleanup = parse_kill_session(str(result.stdout or ""))
+        cleanup.rc = rc
+        return cleanup
+
+    async def _recorded_rc(self, token: str) -> str | None:
+        """The exit code a timed-out command recorded, if it finished; read as its own user."""
+        path = shlex.quote(f"{self._fg_dir}/{token}.rc")
+        try:
+            result = await self._environment.exec(
+                f"head -c 8 {path} 2>/dev/null", timeout_sec=RECORDED_RC_TIMEOUT_SEC
+            )
+        except Exception as e:  # noqa: BLE001 - backends raise varied types
+            raise_if_environment_gone(e)
+            return None
+        raise_if_exec_result_gone(result)
+        value = str(result.stdout or "").strip()
+        return value if value.isdigit() and len(value) <= 3 else None
 
     async def _sandbox_answers(self) -> bool:
         """Whether a trivial command still runs in the sandbox. A probe that

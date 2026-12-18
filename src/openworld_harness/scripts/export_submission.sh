@@ -21,6 +21,17 @@ full=$(git rev-parse -q --verify "$commit^{commit}" 2>/dev/null) || {
 base=$(git rev-parse -q --verify "refs/proximus/baseline^{commit}" 2>/dev/null) ||
     base=$(git hash-object -t tree /dev/null)
 
+# Root writes through paths under $out_dir, so its parent must be this user's
+# alone: in a directory the agent user can write, it could swap $out_dir for one
+# whose files are symlinks to files root then overwrites.
+parent=$(dirname "$out_dir")
+mkdir -p -m 0700 "$parent" || exit 3
+# shellcheck disable=SC2046
+set -- $(ls -ldn "$parent" 2>/dev/null)
+case "${1:-}" in
+    d????[!w]??[!w]*) [ "${3:-}" = "$(id -u)" ] ;;
+    *) false ;;
+esac || { echo "export staging parent is not private to uid $(id -u): $parent" >&2; exit 3; }
 rm -rf "$out_dir" && mkdir -p "$out_dir" || exit 3
 changes="$out_dir/changes"
 # Raw diff lines ":oldmode newmode oldoid newoid status<TAB>path"; paths with

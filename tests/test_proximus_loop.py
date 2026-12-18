@@ -1203,14 +1203,8 @@ async def test_image_batch_requests_and_archive_numbering(
             Path(target_path).write_bytes(png)
 
     agent = make_agent(tmp_path)
-    write_bytes = Path.write_bytes
-
-    def save_bytes(path, data):
-        if fail_first_save and path == agent.logs_dir / "images/turn0001-00.png":
-            raise OSError("image archive write failed")
-        return write_bytes(path, data)
-
-    monkeypatch.setattr(Path, "write_bytes", save_bytes)
+    if fail_first_save:  # a directory in the way: the first image write fails
+        (agent.logs_dir / "images" / "turn0001-00.png").mkdir(parents=True)
     await agent.run("Task", ImageEnv(), AgentContext())  # type: ignore[arg-type]
 
     part = {

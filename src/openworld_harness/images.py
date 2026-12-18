@@ -1,6 +1,7 @@
 import base64
 import io
 import logging
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -166,9 +167,19 @@ def save(
     ext = _EXTENSIONS.get(media_type, "bin")
     name = f"turn{turn:04d}-{index:02d}.{ext}"
     try:
-        path = logs_dir / "images" / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(base64.b64decode(image_b64))
+        data = base64.b64decode(image_b64)
+        images = logs_dir / "images"
+        images.mkdir(parents=True, exist_ok=True)
+        # logs_dir can be bind-mounted into the sandbox: never write through a
+        # symlink the agent planted there.
+        dir_fd = os.open(images, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+            fd = os.open(name, flags, 0o644, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
     except (OSError, ValueError) as e:
         logger.debug(f"Could not save viewed image {name}: {e}")
         return None

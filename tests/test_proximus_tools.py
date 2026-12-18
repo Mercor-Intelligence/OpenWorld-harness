@@ -816,14 +816,18 @@ class TestConsecutiveExecFailures:
 
 
 class KillingEnv:
-    """The model's wrapped command times out (in the given way); the root
-    kill_session exec answers with canned output (or raises)."""
+    """The model's wrapped command times out (in the given way); the read of its
+    recorded exit code and the root kill_session exec answer with canned output
+    (or the latter raises)."""
 
-    def __init__(self, timeout_kind="raise", killer_stdout="", killer_error=None):
+    def __init__(
+        self, timeout_kind="raise", killer_stdout="", killer_error=None, recorded_rc=""
+    ):
         self.calls: list[dict] = []
         self.timeout_kind = timeout_kind
         self.killer_stdout = killer_stdout
         self.killer_error = killer_error
+        self.recorded_rc = recorded_rc
 
     async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
         self.calls.append(
@@ -835,6 +839,8 @@ class KillingEnv:
             if self.timeout_kind == "early-dash-one":
                 return ExecResult(stdout="boom", stderr=None, return_code=-1)
             raise TimeoutError()
+        if command.startswith("head -c 8 "):
+            return ExecResult(stdout=self.recorded_rc, stderr=None, return_code=0)
         if self.killer_error is not None:
             raise self.killer_error
         return ExecResult(stdout=self.killer_stdout, stderr=None, return_code=0)
@@ -851,9 +857,10 @@ class TestTimeoutCleanup:
         assert result.is_error and result.exit_code is None
         assert "timed out after 60s" in result.content
         assert "every process it started (3 in all)" in result.content
-        wrapped, killer = env.calls
+        wrapped, reader, killer = env.calls
         assert 'PROXIMUS_FG_CMD="make -j8"' in wrapped["command"]
         token = wrapped["command"].split()[-1]
+        assert reader["user"] is None and f"{token}.rc" in reader["command"]
         assert killer["user"] == "root"
         assert f"token={token};" in killer["command"]
         assert (executor.n_timeouts, executor.n_timeout_killed) == (1, 3)
@@ -866,7 +873,7 @@ class TestTimeoutCleanup:
         assert executor.n_timeout_survivors == 1
 
     async def test_finished_command_with_background_output_holder(self):
-        env = KillingEnv(killer_stdout="sid=42\nkilled=1\nrc=0\n")
+        env = KillingEnv(killer_stdout="sid=42\nkilled=1\nrc=\n", recorded_rc="0\n")
         result = await self.executor(env).bash(
             BashArgs(command="server &", timeout_sec=60)
         )
@@ -881,7 +888,7 @@ class TestTimeoutCleanup:
         assert "in all" not in result.content
 
     async def test_command_that_finished_at_the_deadline(self):
-        env = KillingEnv(killer_stdout="sid=42\nkilled=0\nrc=124\n")
+        env = KillingEnv(killer_stdout="sid=42\nkilled=0\nrc=\n", recorded_rc="124\n")
         result = await self.executor(env).bash(BashArgs(command="x", timeout_sec=60))
         assert "finished (exit 124) just as the timeout hit" in result.content
         assert "kept its output open" not in result.content

@@ -32,6 +32,7 @@ from typing import Any
 
 from openworld_harness.config import (
     RUN_ONLY_OPTIONS,
+    TASK_LLM_CALL_KWARGS,
     WEB_OPTION_PREFIX,
     OpenWorldConfig,
 )
@@ -121,18 +122,38 @@ def task_agent_kwargs(
             for key in layer
             if key.startswith(WEB_OPTION_PREFIX) or key in RUN_ONLY_OPTIONS
         )
-        if run_only:
-            # Whether a run may search the web, and as of when, and which host
-            # files it copies into the sandbox, are the runner's call.
-            raise ValueError(
-                f"{where} in {task_dir} sets {', '.join(run_only)}: web options "
-                "and host paths are run options, passed as overrides"
+        call_kwargs = layer.get("llm_call_kwargs")
+        if isinstance(call_kwargs, dict):
+            run_only += sorted(
+                f"llm_call_kwargs.{key}"
+                for key in call_kwargs
+                if key not in TASK_LLM_CALL_KWARGS
             )
-    # Relative template paths in the task's own tables are task-relative.
-    for layer in (table, model_table):
+        if run_only:
+            # Whether a run may search the web, and as of when, which host
+            # files it copies into the sandbox, and which key it sends to which
+            # server, are the runner's call.
+            raise ValueError(
+                f"{where} in {task_dir} sets {', '.join(run_only)}: web options, "
+                "host paths and model credentials are run options, passed as "
+                "overrides"
+            )
+    # Template paths in the task's own tables are task-relative, and must stay
+    # inside the task: the template is read on the host.
+    task_root = Path(task_dir).resolve()
+    for where, layer in (
+        (f"[agent.{name}]", table),
+        (f'[agent.{name}.models."{model_name}"]', model_table),
+    ):
         template = layer.get("prompt_template_path")
-        if isinstance(template, str) and not Path(template).is_absolute():
-            layer["prompt_template_path"] = str((Path(task_dir) / template).resolve())
+        if isinstance(template, str):
+            resolved = (task_root / template).resolve()
+            if Path(template).is_absolute() or not resolved.is_relative_to(task_root):
+                raise ValueError(
+                    f"{where} in {task_dir} sets prompt_template_path {template!r}, "
+                    "which is not a path inside the task directory"
+                )
+            layer["prompt_template_path"] = str(resolved)
     kwargs = _merge(defaults or {}, table)
     kwargs = _merge(kwargs, dict(model_table))
     kwargs = _merge(kwargs, overrides or {})

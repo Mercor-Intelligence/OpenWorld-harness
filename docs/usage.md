@@ -180,9 +180,13 @@ reasoning_effort = "max"
 
 Later layers win: defaults, `[agent.openworld]` (or `[agent.proximus]`), the run's
 model table, overrides.
-`time_budget_sec` defaults to `[agent].timeout_sec`, relative template paths are
-task-relative, and `workspace_git_excludes` defaults to the task's `/app` artifact
-excludes. Invalid options raise `ValueError` before any sandbox starts.
+`time_budget_sec` defaults to `[agent].timeout_sec`, template paths are
+task-relative and must stay inside the task, and `workspace_git_excludes` defaults
+to the task's `/app` artifact excludes. Which key goes to which server is the
+runner's call: task tables reject `api_key_env` and `api_base`, and their
+`llm_call_kwargs` take only request-shaping keys (sampling, token limits,
+reasoning, `stream`, `timeout`, `tool_choice`, `extra_body`); pass anything else
+as an override. Invalid options raise `ValueError` before any sandbox starts.
 
 ## Limits
 
