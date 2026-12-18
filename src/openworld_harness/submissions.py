@@ -82,26 +82,32 @@ def _install(built: Path, dest: Path) -> None:
     """Make ``built`` the directory at ``dest``. Whatever is at ``dest`` -- the
     previous export, or a file, symlink or tree planted there, removable or not
     -- is first renamed aside (a rename in the same parent never follows a link
-    or looks inside), and removed as far as it can be once ``built`` is in
-    place. A name planted at ``dest`` between the two renames fails the second;
-    the previous export is then put back, or left aside if ``dest`` is taken,
-    never discarded, and the install is tried again."""
+    or looks inside). A name planted at ``dest`` between the two renames fails
+    the second; it is moved aside too and the install is tried again. Once
+    ``built`` is in place every set-aside name is removed as far as it can be.
+    If every try fails, the first one set aside (the previous export) is put
+    back, or left aside if ``dest`` is taken, never discarded."""
+    asides: list[Path] = []
     try:
         for attempt in range(3):
-            aside = None
             if os.path.lexists(dest):
                 aside = dest.with_name(f".{dest.name}.old-{secrets.token_hex(8)}")
                 os.rename(dest, aside)
+                asides.append(aside)
             try:
                 os.rename(built, dest)
             except OSError:
-                if aside is not None:
+                if attempt < 2:
+                    continue
+                if asides:
+                    previous, *planted = asides
+                    # dest taken: the previous export stays aside, not discarded.
                     with contextlib.suppress(OSError):
-                        os.rename(aside, dest)
-                if attempt == 2:
-                    raise
-                continue
-            if aside is not None:
+                        os.rename(previous, dest)
+                    for name in planted:
+                        _remove(name)
+                raise
+            for aside in asides:
                 _remove(aside)
             return
     except BaseException:
