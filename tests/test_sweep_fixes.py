@@ -799,3 +799,26 @@ async def test_large_inputs_with_a_total_cap_sizes_files():
 def test_errno_minus_5_is_a_lost_sandbox():
     error = ConnectionError("[Errno -5] No address associated with hostname")
     assert tools._is_environment_transport_loss(error)
+
+
+def test_a_lost_install_keeps_the_previous_export(tmp_path, monkeypatch):
+    # A name planted at dest between the two renames fails the install; the
+    # previous export must survive it.
+    dest = tmp_path / "winner"
+    dest.mkdir()
+    (dest / "manifest.json").write_text("previous")
+    built = tmp_path / ".winner.new-x"
+    built.mkdir()
+    real_rename = os.rename
+
+    def contested_rename(src, dst):
+        if Path(src) == built:
+            raise OSError(66, "Directory not empty")  # the agent got there first
+        real_rename(src, dst)
+
+    monkeypatch.setattr(submissions_mod.os, "rename", contested_rename)
+    with pytest.raises(OSError):
+        submissions_mod._install(built, dest)
+    assert (dest / "manifest.json").read_text() == "previous"
+    assert not built.exists()
+    assert leftovers(tmp_path) == []

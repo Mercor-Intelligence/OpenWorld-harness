@@ -82,8 +82,10 @@ def _install(built: Path, dest: Path) -> None:
     """Make ``built`` the directory at ``dest``. Whatever is at ``dest`` -- the
     previous export, or a file, symlink or tree planted there, removable or not
     -- is first renamed aside (a rename in the same parent never follows a link
-    or looks inside), then removed as far as it can be. A name planted at
-    ``dest`` again between the two renames is moved aside the same way."""
+    or looks inside), and removed as far as it can be once ``built`` is in
+    place. A name planted at ``dest`` between the two renames fails the second;
+    the previous export is then put back, or left aside if ``dest`` is taken,
+    never discarded, and the install is tried again."""
     try:
         for attempt in range(3):
             aside = None
@@ -93,12 +95,14 @@ def _install(built: Path, dest: Path) -> None:
             try:
                 os.rename(built, dest)
             except OSError:
+                if aside is not None:
+                    with contextlib.suppress(OSError):
+                        os.rename(aside, dest)
                 if attempt == 2:
                     raise
                 continue
-            finally:
-                if aside is not None:
-                    _remove(aside)
+            if aside is not None:
+                _remove(aside)
             return
     except BaseException:
         shutil.rmtree(built, ignore_errors=True)
