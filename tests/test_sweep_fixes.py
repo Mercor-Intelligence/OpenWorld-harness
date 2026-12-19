@@ -799,3 +799,76 @@ async def test_large_inputs_with_a_total_cap_sizes_files():
 def test_errno_minus_5_is_a_lost_sandbox():
     error = ConnectionError("[Errno -5] No address associated with hostname")
     assert tools._is_environment_transport_loss(error)
+
+
+def test_a_lost_install_keeps_the_previous_export(tmp_path, monkeypatch):
+    # A name planted at dest between the two renames fails the install; the
+    # previous export must survive it.
+    dest = tmp_path / "winner"
+    dest.mkdir()
+    (dest / "manifest.json").write_text("previous")
+    built = tmp_path / ".winner.new-x"
+    built.mkdir()
+    real_rename = os.rename
+
+    def contested_rename(src, dst):
+        if Path(src) == built:
+            raise OSError(66, "Directory not empty")  # the agent got there first
+        real_rename(src, dst)
+
+    monkeypatch.setattr(submissions_mod.os, "rename", contested_rename)
+    with pytest.raises(OSError):
+        submissions_mod._install(built, dest)
+    assert (dest / "manifest.json").read_text() == "previous"
+    assert not built.exists()
+    assert leftovers(tmp_path) == []
+
+
+def test_a_contested_install_leaves_no_set_aside_trees(tmp_path, monkeypatch):
+    # A name re-planted at dest between the renames is moved aside too; once the
+    # new export lands, every set-aside tree (the previous export included) is
+    # removed, not only the newest.
+    dest = tmp_path / "winner"
+    dest.mkdir()
+    (dest / "manifest.json").write_text("previous")
+    built = tmp_path / ".winner.new-x"
+    built.mkdir()
+    (built / "manifest.json").write_text("new")
+    real_rename = os.rename
+    contested = iter([True, True, False])
+
+    def contested_rename(src, dst):
+        if Path(src) == built and next(contested):
+            (dest / "planted").mkdir(parents=True)  # the agent got there first
+            raise OSError(66, "Directory not empty")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(submissions_mod.os, "rename", contested_rename)
+    submissions_mod._install(built, dest)
+    assert (dest / "manifest.json").read_text() == "new"
+    assert leftovers(tmp_path) == []
+
+
+def test_a_lost_install_puts_back_the_previous_export_not_a_plant(
+    tmp_path, monkeypatch
+):
+    dest = tmp_path / "winner"
+    dest.mkdir()
+    (dest / "manifest.json").write_text("previous")
+    built = tmp_path / ".winner.new-x"
+    built.mkdir()
+    real_rename = os.rename
+
+    def contested_rename(src, dst):
+        if Path(src) == built:
+            (dest / "planted").mkdir(parents=True)
+            raise OSError(66, "Directory not empty")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(submissions_mod.os, "rename", contested_rename)
+    with pytest.raises(OSError):
+        submissions_mod._install(built, dest)
+    # The last plant still holds dest, so the previous export stays aside.
+    kept = [p for p in tmp_path.glob(".winner.old-*")]
+    assert [(p / "manifest.json").read_text() for p in kept] == ["previous"]
+    assert not built.exists()
