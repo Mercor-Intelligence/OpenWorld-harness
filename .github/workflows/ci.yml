@@ -11,8 +11,14 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Every job runs on ubuntu-24.04-vnet, a runner attached to Mercor's Azure
+# network. This repository is public, so a pull request from a fork must not
+# run there: each job skips pull requests whose head is not in this repository
+# (VUL-1943). To test a contributor's change, push it to a branch here.
 jobs:
   quality:
+    # Fork PRs never run here (VUL-1943): see the note above `jobs:`.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-vnet
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -25,6 +31,8 @@ jobs:
       - run: uv run --locked ruff format --check src tests scripts examples
 
   tests:
+    # Fork PRs never run here (VUL-1943): see the note above `jobs:`.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-vnet
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -42,6 +50,8 @@ jobs:
   static-git:
     # Builds the static git for `static_git_path` (scripts/build-static-git.sh) and runs the
     # git operations the harness performs in base images that ship no git.
+    # Fork PRs never run here (VUL-1943): see the note above `jobs:`.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-vnet
     timeout-minutes: 15
     steps:
@@ -62,6 +72,8 @@ jobs:
   lock:
     # Fails when uv.lock is stale, and uploads a regenerated one as the
     # `uv-lock` artifact (uv cannot reach PyPI from every dev box).
+    # Fork PRs never run here (VUL-1943): see the note above `jobs:`.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-vnet
     timeout-minutes: 10
     steps:
