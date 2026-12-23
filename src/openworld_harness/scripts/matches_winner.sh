@@ -9,7 +9,8 @@ cd "$wd" || { echo "workspace directory missing" >&2; exit 3; }
 git rev-parse -q --verify "$winner^{commit}" >/dev/null || exit 1
 case "$commit" in
     ""|HEAD|head)
-        git diff --quiet "$winner" || exit 1
+        # No diff driver the model configured runs as root.
+        git diff --quiet --no-ext-diff --no-textconv "$winner" || exit 1
         untracked=$(git ls-files --others --exclude-standard)
         [ -z "$untracked" ] || exit 1
         ;;

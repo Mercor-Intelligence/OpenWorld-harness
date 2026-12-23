@@ -169,8 +169,11 @@ find_victim() {  # -> $vpid, $vrss (bytes); vpid empty when none
             line=
             read -r line < "$d/stat" 2>/dev/null || continue
             rest=${line##*) }
+            # The split can be of process-name text: never expand it as a glob.
+            set -f
             # shellcheck disable=SC2086
             set -- $rest
+            set +f
             [ "${4:-}" = "$scope" ] || continue
         fi
         adj=0

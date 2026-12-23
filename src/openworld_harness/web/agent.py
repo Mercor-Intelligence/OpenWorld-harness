@@ -28,7 +28,7 @@ from harbor.models.agent.context import AgentContext
 from pydantic import BaseModel, ConfigDict, Field
 
 import openworld_harness.prompts as prompts
-from openworld_harness import llm, tools
+from openworld_harness import llm, tools, utils
 from openworld_harness.config import BUDGET_MARGIN_SEC, OpenWorldConfig
 from openworld_harness.proximus import Proximus
 from openworld_harness.web import cgdp, exa
@@ -791,7 +791,7 @@ class WebTools(Proximus):
     def _log(self, entry: dict[str, Any]) -> None:
         try:
             self.logs_dir.mkdir(parents=True, exist_ok=True)
-            with (self.logs_dir / WEB_LOG).open("a") as f:
+            with utils.open_log(self.logs_dir / WEB_LOG, append=True) as f:
                 f.write(json.dumps(entry, default=str) + "\n")
         except OSError as e:
             self.logger.debug(f"Could not append to {WEB_LOG}: {e}")

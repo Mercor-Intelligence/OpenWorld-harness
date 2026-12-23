@@ -83,9 +83,17 @@ procs=$(for d in /proc/[0-9]*; do
     comm=${line#*(}
     comm=${comm%)*}
     rest=${line##*) }
+    # A newline in comm can end the read inside the name, so the split may be
+    # of name text: never expand it as a glob.
+    set -f
     # shellcheck disable=SC2086
     set -- $rest
-    printf '%s %s %s %s\n' "${d#/proc/}" "${3:-0}" "$rss" "$comm"
+    set +f
+    pgid=${3:-0}
+    # A name can't produce 20 fields, so fewer means the read stopped inside it.
+    [ $# -ge 20 ] || pgid=0
+    case "$pgid" in *[!0-9]*) pgid=0 ;; esac
+    printf '%s %s %s %s\n' "${d#/proc/}" "$pgid" "$rss" "$comm"
 done)
 
 # Per-group sums (G pgid pages n) and the total (T pages n).
@@ -97,6 +105,8 @@ agg=$(printf '%s\n' "$procs" | sort -k2,2n 2>/dev/null | {
     tn=0
     while read -r pid pgid rss _; do
         [ -n "$pid" ] || continue
+        # Only digits reach shell arithmetic.
+        case "$rss" in ''|*[!0-9]*) continue ;; esac
         ts=$((ts + rss))
         tn=$((tn + 1))
         if [ "$pgid" != "$g" ]; then
