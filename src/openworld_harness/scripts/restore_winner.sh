@@ -7,5 +7,6 @@
 # Runs as root (see record_commit.sh).
 cd "$wd" || { echo "workspace directory missing" >&2; exit 3; }
 git update-ref refs/proximus/end-state HEAD || true
-git checkout -q -f "$winner" || { echo "checkout failed" >&2; exit 4; }
+# No post-checkout hook the model planted runs as root.
+git -c core.hooksPath=/dev/null checkout -q -f "$winner" || { echo "checkout failed" >&2; exit 4; }
 echo "restored"

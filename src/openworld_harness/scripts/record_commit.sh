@@ -124,8 +124,8 @@ else
             made_commit=1
         fi
     elif git rev-parse -q --verify HEAD^{commit} >/dev/null \
-        && git diff --cached --quiet \
-        && git diff --quiet; then
+        && git diff --cached --quiet --no-ext-diff --no-textconv \
+        && git diff --quiet --no-ext-diff --no-textconv; then
         full=$(git rev-parse HEAD)
     else
         git commit -qm "Proximus submission snapshot" --no-verify --allow-empty \

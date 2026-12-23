@@ -28,6 +28,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai.chat.gpt_5_transformation import OpenAIGPT5Config
 from litellm.types.utils import ModelResponse
 
+from openworld_harness import utils
 from openworld_harness.config import BUDGET_MARGIN_SEC, ProximusConfig
 
 _MODEL_REGISTRATION_LOCK = threading.Lock()
@@ -582,7 +583,8 @@ class _ProviderHealth:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._path.with_suffix(self._path.suffix + ".tmp")
-            tmp.write_text(json.dumps(self._data, sort_keys=True))
+            with utils.open_log(tmp) as f:
+                f.write(json.dumps(self._data, sort_keys=True))
             tmp.replace(self._path)
         except OSError as error:
             self._logger.debug("Could not write provider health: %s", error)
