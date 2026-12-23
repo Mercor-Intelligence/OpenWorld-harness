@@ -534,7 +534,7 @@ class MemoryWatchdog:
             or used * 1024**2 >= HIGH_WATER * self.limit_bytes
         ):
             try:
-                with self._samples_path.open("a") as f:
+                with utils.open_log(self._samples_path, append=True) as f:
                     f.write(json.dumps(sample, separators=(",", ":")) + "\n")
             except OSError as e:
                 self._logger.debug(f"Memory samples not written: {e}")

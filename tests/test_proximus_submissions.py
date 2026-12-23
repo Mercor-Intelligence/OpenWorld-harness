@@ -95,16 +95,25 @@ def make_submissions(
 # Injected by Submissions._git_exec on EVERY harness git call: root git refuses the
 # agent-owned repo without safe.directory.
 def git_safe_env(wd: str = "/app") -> dict:
-    """safe.directory for root git, plus uncompressed loose objects."""
-    return {
-        "GIT_CONFIG_COUNT": "3",
-        "GIT_CONFIG_KEY_0": "safe.directory",
-        "GIT_CONFIG_VALUE_0": wd,
-        "GIT_CONFIG_KEY_1": "core.compression",
-        "GIT_CONFIG_VALUE_1": "0",
-        "GIT_CONFIG_KEY_2": "core.looseCompression",
-        "GIT_CONFIG_VALUE_2": "0",
-    }
+    """safe.directory for root git, uncompressed loose objects, and nothing
+    the repository's config names may run a command."""
+    config = [
+        ("safe.directory", wd),
+        ("core.compression", "0"),
+        ("core.looseCompression", "0"),
+        ("core.hooksPath", "/dev/null"),
+        ("core.fsmonitor", "false"),
+        ("core.attributesFile", "/dev/null"),
+        ("commit.gpgSign", "false"),
+        ("log.showSignature", "false"),
+        ("submodule.recurse", "false"),
+        ("diff.ignoreSubmodules", "dirty"),
+    ]
+    env = {"GIT_CONFIG_COUNT": str(len(config))}
+    for i, (key, value) in enumerate(config):
+        env[f"GIT_CONFIG_KEY_{i}"] = key
+        env[f"GIT_CONFIG_VALUE_{i}"] = value
+    return env
 
 
 # ----- the record (submissions.jsonl + summary/winner) -----

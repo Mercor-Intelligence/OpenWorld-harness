@@ -51,8 +51,14 @@ sweep() {
         line=
         read -r line < "$d/stat" 2>/dev/null || continue
         rest=${line##*) }
+        # A newline in comm can end the read inside the name, so the split may
+        # be of name text: never expand it as a glob, and a line cut short (a
+        # name can't produce 20 fields) is no session member.
+        set -f
         # shellcheck disable=SC2086
         set -- $rest
+        set +f
+        [ $# -ge 20 ] || continue
         [ "${4:-}" = "$sid" ] || continue
         case "$1" in Z|X|x) continue ;; esac
         state=$1

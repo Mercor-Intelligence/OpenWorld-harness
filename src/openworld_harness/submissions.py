@@ -31,7 +31,40 @@ EXPORT_SANDBOX_DIR = "/var/lib/proximus/export"
 _GIT_CONFIG = (
     ("core.compression", "0"),
     ("core.looseCompression", "0"),
+    # Harness git runs as root in a repository the agent user owns, so nothing
+    # the model wrote into its config may run a command: no hook, fsmonitor,
+    # attributes file, commit signing or signature check, or submodule (whose
+    # own config the drivers below do not cover). Filter drivers are named by
+    # the model, so _NO_FILTER_DRIVERS finds and empties them; the scripts'
+    # porcelain diffs pass --no-ext-diff --no-textconv.
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("core.attributesFile", "/dev/null"),
+    ("commit.gpgSign", "false"),
+    ("log.showSignature", "false"),
+    ("submodule.recurse", "false"),
+    ("diff.ignoreSubmodules", "dirty"),
 )
+# Run before every harness git script. Every filter driver the repository's
+# config defines (its includes too) is overridden as empty and not required,
+# at command scope, which outranks the repository's own config, so no clean,
+# smudge or process command it names runs as root. Subsection names cannot
+# hold a newline, and are only ever data here. Command-scope config
+# (GIT_CONFIG_COUNT, as safe.directory is passed) needs git 2.31 or later.
+_NO_FILTER_DRIVERS = r"""_owh_n=${GIT_CONFIG_COUNT:-0}
+_owh_drivers=$(cd "$wd" 2>/dev/null && git config --name-only --get-regexp '^filter\.' 2>/dev/null |
+    sed -n 's/^\(filter\..*\)\.[^.]*$/\1/p' | sort -u)
+while IFS= read -r _owh_d; do
+    [ -n "$_owh_d" ] || continue
+    for _owh_kv in clean= smudge= process= required=false; do
+        export "GIT_CONFIG_KEY_$_owh_n=$_owh_d.${_owh_kv%%=*}" "GIT_CONFIG_VALUE_$_owh_n=${_owh_kv#*=}"
+        _owh_n=$((_owh_n + 1))
+    done
+done <<OWH_DRIVERS
+$_owh_drivers
+OWH_DRIVERS
+export GIT_CONFIG_COUNT=$_owh_n
+"""
 DEFAULT_SUBMISSION_TIMEOUT_SEC = 600
 # Of a submission's time, what staging the live workspace may not use: the
 # commit, pin and chown still need it.
@@ -185,7 +218,7 @@ class Submissions:
             git_env[f"GIT_CONFIG_KEY_{i}"] = key
             git_env[f"GIT_CONFIG_VALUE_{i}"] = value
         result = await self._environment.exec(
-            script,
+            _NO_FILTER_DRIVERS + script,
             env={**git_env, **env},
             timeout_sec=timeout_sec,
             user="root",
@@ -361,7 +394,7 @@ class Submissions:
         self._submissions.append(entry)
         try:
             self._record_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._record_path.open("a") as f:
+            with utils.open_log(self._record_path, append=True) as f:
                 f.write(json.dumps({"ts": time.time(), **entry}) + "\n")
         except Exception as e:
             self._logger.warning(f"Could not write submissions.jsonl: {e}")
