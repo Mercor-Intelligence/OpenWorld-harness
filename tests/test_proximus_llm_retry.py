@@ -737,13 +737,13 @@ def test_a_failing_reasoning_restore_keeps_litellms_choices(monkeypatch, caplog)
 def _proxied_timeout() -> LiteLLMBadRequestError:
     """What a LiteLLM proxy returns for a call that ran out of time: a 400,
     not a litellm.Timeout (an OpenWorldEngineer run's last call of its budget,
-    behind Atlas's LLM gateway)."""
+    behind a LiteLLM proxy)."""
     return LiteLLMBadRequestError(
         message=(
             "OpenAIException - litellm.Timeout: Connection timed out. Timeout "
             "passed=130.0, time taken=131.005 seconds"
         ),
-        model="gemini-4-neon",
+        model="some-model",
         llm_provider="openai",
     )
 
@@ -790,4 +790,112 @@ async def test_a_call_that_timed_out_behind_a_proxy_is_sent_again(monkeypatch):
     result = await llm.query(messages=[], tools=None)
 
     assert calls["n"] == 2
+    assert result.content == "recovered"
+
+
+# A provider out of capacity is retried.
+
+# What Fireworks returns for a call it has no capacity for: a 400 that asks for
+# a retry, relayed by a LiteLLM proxy.
+FIREWORKS_OVERLOADED = (
+    "OpenAIException - litellm.BadRequestError: Fireworks_aiException - "
+    '{"error":{"object":"error","type":"invalid_request_error",'
+    '"code":"invalid_request_error",'
+    '"message":"service overloaded, please try again later"}}'
+)
+
+# Other 400s seen from the same providers: each is a request the provider
+# refuses again, so it stays fatal.
+FATAL_400S = {
+    "openai": (
+        'OpenAIException - {"error": {"code": "invalid_value", "message": "The '
+        "image you provided requires 49266 patches after processing, exceeding "
+        'the limit of 30000.", "type": "invalid_request_error"}}'
+    ),
+    "anthropic": (
+        'AnthropicException - {"type":"error","error":{"type":'
+        '"invalid_request_error","message":"messages.0.content.0.image.source.'
+        'base64: image exceeds 10 MB maximum"}}'
+    ),
+    "vertex_ai": (
+        'OpenAIException - {"error": {"code": 404, "message": "models/x is not '
+        'found for API version v1alpha", "status": "NOT_FOUND"}}'
+    ),
+    "vercel": (
+        "OpenAIException - The prompt is too long: 312521, model maximum "
+        "context length: 262141"
+    ),
+    "fireworks": (
+        'Fireworks_aiException - {"error":{"message":"Invalid tool call in '
+        "messages: tool_calls[].function.arguments for function 'bash' must be "
+        'a JSON object string (or an object), got invalid JSON",'
+        '"type":"invalid_request_error","code":400}}'
+    ),
+    "baseten": (
+        "OpenAIException - The assistant turn at messages[1] is missing its "
+        "reasoning. Send it back in 'reasoning_content'."
+    ),
+}
+
+
+def _bad_request(message: str) -> LiteLLMBadRequestError:
+    return LiteLLMBadRequestError(
+        message=message, model="some-model", llm_provider="openai"
+    )
+
+
+def test_an_overloaded_provider_400_is_retried():
+    from openworld_harness.llm import _is_retryable, is_provider_overloaded_error
+
+    error = _bad_request(FIREWORKS_OVERLOADED)
+    assert is_provider_overloaded_error(error)
+    assert _is_retryable(error)
+
+
+@pytest.mark.parametrize("provider", sorted(FATAL_400S))
+def test_every_other_400_stays_fatal(provider):
+    from openworld_harness.llm import _is_retryable, is_provider_overloaded_error
+
+    error = _bad_request(FATAL_400S[provider])
+    assert not is_provider_overloaded_error(error)
+    assert not _is_retryable(error)
+
+
+def test_the_overloaded_text_counts_on_a_plain_400_only():
+    from litellm.exceptions import ContextWindowExceededError
+
+    from openworld_harness.llm import _is_retryable, is_provider_overloaded_error
+
+    # Another fatal class carrying the words changes nothing.
+    auth = LiteLLMAuthenticationError(
+        message="service overloaded", model="m", llm_provider="openai"
+    )
+    assert not _is_retryable(auth)
+    # A context-window 400 replays the same history and fails the same way.
+    window = ContextWindowExceededError(
+        message="service overloaded", model="m", llm_provider="openai"
+    )
+    assert not is_provider_overloaded_error(window)
+
+
+@pytest.mark.asyncio
+async def test_a_call_the_provider_was_too_overloaded_for_is_sent_again(monkeypatch):
+    llm = _llm()
+    calls = {"n": 0}
+
+    async def fake_acompletion(messages, tools):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise _bad_request(FIREWORKS_OVERLOADED)
+        return "recovered"
+
+    monkeypatch.setattr(llm, "_acompletion", fake_acompletion)
+    monkeypatch.setattr(
+        llm, "_parse_response", lambda r: ParsedResponse(content=str(r), tool_calls=[])
+    )
+    monkeypatch.setattr("tenacity.wait_random_exponential", lambda **_: 0)
+
+    result = await llm.query(messages=[], tools=None)
+
+    assert calls["n"] == 3
     assert result.content == "recovered"

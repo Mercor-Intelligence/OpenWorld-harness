@@ -1,11 +1,15 @@
+import asyncio
 import contextlib
+import errno
 import json
 import logging
 import os
 import re
 import secrets
 import shutil
+import stat
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -86,75 +90,204 @@ def _create_in(dir_fd: int, name: str):
     return os.fdopen(os.open(name, flags, 0o644, dir_fd=dir_fd), "wb")
 
 
-def _write_export(
-    parent: Path, prefix: str, files: dict[str, Path], manifest: bytes
-) -> Path:
-    """A new directory in ``parent`` holding copies of ``files`` and
-    ``manifest.json``. It is made fresh (mkdtemp: unpredictable name, mode 0700),
-    and every file is created through its fd with O_EXCL|O_NOFOLLOW, so nothing
-    planted beside it in ``parent`` is ever written through or in the way."""
-    built = Path(tempfile.mkdtemp(dir=parent, prefix=prefix))
+def _open_regular(path: Path):
+    """``path`` opened for reading if it is a regular file, never through a
+    symlink. A download can be a link the sandbox made (Harbor's Docker
+    transport keeps links), and copying through it would read a host file into
+    an export the sandbox can read back; anything but a regular file raises
+    OSError, which fails the export."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        fd = os.open(built, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path.name} is not a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+# os.link errors that mean "no hard link here", not "the name is taken".
+_NO_LINK = {
+    errno.EXDEV,
+    errno.EPERM,
+    errno.EMLINK,
+    errno.ENOTSUP,
+    errno.EOPNOTSUPP,
+    errno.ENOSYS,
+}
+
+
+def _place(src, source: Path, dir_fd: int, name: str) -> None:
+    """Put the download ``src``, open from ``source``, into ``dir_fd`` as ``name``.
+    A hard link when ``source`` is on the same filesystem as ``dir_fd`` (the
+    host staging directory and the logs on one volume), so an export of up to
+    ``submission_export_max_mb`` is never held twice while it is assembled; a
+    copy otherwise. Either way a name already there fails (EEXIST, as
+    ``_create_in``'s O_EXCL does), and the link is checked to be the inode that
+    was opened as a regular file."""
+    try:
+        os.link(source, name, dst_dir_fd=dir_fd, follow_symlinks=False)
+    except OSError as e:
+        if e.errno not in _NO_LINK:
+            raise
+        with _create_in(dir_fd, name) as out:
+            shutil.copyfileobj(src, out)
+        return
+    opened = os.fstat(src.fileno())
+    linked = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    if (linked.st_dev, linked.st_ino) != (opened.st_dev, opened.st_ino):
+        raise OSError(errno.EINVAL, "the download changed while it was placed", name)
+    os.fchmod(src.fileno(), 0o644)  # as _create_in makes a copy
+
+
+def _open_parent(dest: Path) -> int:
+    """``dest``'s parent directory, made if missing and opened without following
+    a link at its name. Every step of an export inside it then goes through this
+    fd, so an agent that swaps the parent for a link (it is in, or one below,
+    ``logs_dir``, which Harbor's Docker environment mounts into the sandbox)
+    gets a failed export, never one written where the link points. ``logs_dir``
+    itself is the mount point, which the sandbox cannot replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def _write_export(
+    parent_fd: int, prefix: str, files: dict[str, Path], manifest: bytes
+) -> str:
+    """The name of a new directory in ``parent_fd`` holding ``files`` (linked or
+    copied, see ``_place``) and ``manifest.json``. It is made fresh (an
+    unpredictable name, mode 0700, refused if anything is there), and every file
+    is placed through its fd, refusing a name already there, so nothing planted
+    beside it is ever written through or in the way."""
+    built = f"{prefix}{secrets.token_hex(8)}"
+    os.mkdir(built, 0o700, dir_fd=parent_fd)
+    try:
+        fd = os.open(
+            built, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+        )
         try:
             for name, source in files.items():
-                with source.open("rb") as src, _create_in(fd, name) as out:
-                    shutil.copyfileobj(src, out)
+                with _open_regular(source) as src:
+                    _place(src, source, fd, name)
             with _create_in(fd, "manifest.json") as out:
                 out.write(manifest)
             os.fchmod(fd, 0o755)  # through the fd, not a path the agent could swap
         finally:
             os.close(fd)
     except BaseException:
-        shutil.rmtree(built, ignore_errors=True)
+        _remove(built, parent_fd)
         raise
     return built
 
 
-def _install(built: Path, dest: Path) -> None:
-    """Make ``built`` the directory at ``dest``. Whatever is at ``dest`` -- the
-    previous export, or a file, symlink or tree planted there, removable or not
-    -- is first renamed aside (a rename in the same parent never follows a link
-    or looks inside). A name planted at ``dest`` between the two renames fails
-    the second; it is moved aside too and the install is tried again. Once
-    ``built`` is in place every set-aside name is removed as far as it can be.
-    If every try fails, the first one set aside (the previous export) is put
-    back, or left aside if ``dest`` is taken, never discarded."""
-    asides: list[Path] = []
+def _install(built: str, dest: str, parent_fd: int) -> None:
+    """Make ``built`` the directory at ``dest``, both names in ``parent_fd``.
+    Whatever is at ``dest`` -- the previous export, or a file, symlink or tree
+    planted there, removable or not -- is first renamed aside (a rename in the same
+    parent never follows a link or looks inside). A name planted at ``dest``
+    between the two renames fails the second; it is moved aside too and the
+    install is tried again, and one that is gone again before it is moved aside
+    is simply passed over. Once ``built`` is in place every set-aside name is
+    removed as far as it can be. If the install fails, the first one set aside
+    (the previous export) is put back, or left aside if ``dest`` is taken, never
+    discarded."""
+    asides: list[str] = []
     try:
         for attempt in range(3):
-            if os.path.lexists(dest):
-                aside = dest.with_name(f".{dest.name}.old-{secrets.token_hex(8)}")
-                os.rename(dest, aside)
-                asides.append(aside)
+            if _exists(dest, parent_fd):
+                aside = f".{dest}.old-{secrets.token_hex(8)}"
+                try:
+                    os.rename(dest, aside, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass  # gone since; nothing to set aside
+                else:
+                    asides.append(aside)
             try:
-                os.rename(built, dest)
+                os.rename(built, dest, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
             except OSError:
                 if attempt < 2:
                     continue
-                if asides:
-                    previous, *planted = asides
-                    # dest taken: the previous export stays aside, not discarded.
-                    with contextlib.suppress(OSError):
-                        os.rename(previous, dest)
-                    for name in planted:
-                        _remove(name)
                 raise
             for aside in asides:
-                _remove(aside)
+                _remove(aside, parent_fd)
             return
     except BaseException:
-        shutil.rmtree(built, ignore_errors=True)
+        # On any failure, not only the last rename's.
+        if asides:
+            previous, *planted = asides
+            # dest taken: the previous export stays aside, not discarded.
+            with contextlib.suppress(OSError):
+                os.rename(previous, dest, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            for name in planted:
+                _remove(name, parent_fd)
+        _remove(built, parent_fd)
         raise
 
 
-def _remove(path: Path) -> None:
-    """Remove ``path`` as far as it can be, following no symlink."""
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path, ignore_errors=True)
+def _exists(name: str, dir_fd: int) -> bool:
+    """Whether ``name`` is in ``dir_fd``, a symlink counting as itself."""
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _remove(name: str, dir_fd: int) -> None:
+    """Remove ``name`` in ``dir_fd`` as far as it can be, following no symlink."""
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        shutil.rmtree(name, dir_fd=dir_fd, ignore_errors=True)
     else:
         with contextlib.suppress(OSError):
-            path.unlink()
+            os.unlink(name, dir_fd=dir_fd)
+
+
+def _assemble(
+    dest: Path, manifest: dict[str, Any], staging: Path, stop: threading.Event
+) -> dict[str, Any]:
+    """Write the export downloaded into ``staging`` to ``dest`` (the tail of
+    ``export``, run in a thread), then remove ``staging``. With ``stop`` set
+    before the install starts, nothing is installed; an install already under
+    way finishes."""
+    try:
+        if stop.is_set():
+            return manifest
+        parent_fd = _open_parent(dest)
+        try:
+            prefix = f".{dest.name}.new-"
+            files = (
+                {name: staging / name for name in EXPORT_FILES}
+                if manifest["ok"]
+                else {}
+            )
+            try:
+                built = _write_export(
+                    parent_fd, prefix, files, json.dumps(manifest, indent=2).encode()
+                )
+            except OSError as e:
+                if not files:
+                    raise
+                # Only a name planted in the fresh directory, or a download that
+                # is not a regular file, gets here. Leave a failed export's
+                # manifest instead, so dest still describes this attempt.
+                manifest["ok"] = False
+                manifest["reason"] = f"{type(e).__name__}: {e}"[:300]
+                built = _write_export(
+                    parent_fd, prefix, {}, json.dumps(manifest, indent=2).encode()
+                )
+            if stop.is_set():
+                _remove(built, parent_fd)
+                return manifest
+            _install(built, dest.name, parent_fd)
+            return manifest
+        finally:
+            os.close(parent_fd)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 @dataclass
@@ -463,18 +596,39 @@ class Submissions:
         # plant names in.
         staging = Path(tempfile.mkdtemp(prefix="proximus-export-"))
         try:
-            return await self._export_into(commit, dest, max_mb, manifest, staging)
-        finally:
+            await self._export_into(commit, max_mb, manifest, staging)
+        except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
+            raise
+        # The assembly copies up to the whole export again, so it runs in a
+        # thread, off the event loop the model's timed loop shares. A cancel sets
+        # a stop flag the thread checks before writing and again before
+        # installing: one that lands before the install installs nothing, one
+        # that lands later lets the install finish (renames only), so dest holds
+        # a complete export, the previous one or this one.
+        # Either way the cancellation waits for the thread, so nothing lands
+        # after the caller moved on. The thread owns staging.
+        stop = threading.Event()
+        work = asyncio.ensure_future(
+            asyncio.to_thread(_assemble, dest, manifest, staging, stop)
+        )
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            stop.set()
+            with contextlib.suppress(BaseException):
+                await work
+            raise
 
     async def _export_into(
         self,
         commit: str,
-        dest: Path,
         max_mb: int | None,
         manifest: dict[str, Any],
         staging: Path,
-    ) -> dict[str, Any]:
+    ) -> None:
+        """Run the export in the sandbox and download it into ``staging``,
+        filling ``manifest``; ``_assemble`` writes it to ``dest``."""
         started = time.monotonic()
         sandbox_alive = True
         try:
@@ -524,27 +678,6 @@ class Submissions:
                         f"rm -rf {EXPORT_SANDBOX_DIR}", timeout_sec=60, user="root"
                     )
         manifest["export_sec"] = self._since(started)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        prefix = f".{dest.name}.new-"
-        files = (
-            {name: staging / name for name in EXPORT_FILES} if manifest["ok"] else {}
-        )
-        try:
-            built = _write_export(
-                dest.parent, prefix, files, json.dumps(manifest, indent=2).encode()
-            )
-        except OSError as e:
-            if not files:
-                raise
-            # Only a name planted in the fresh directory gets here. Leave a failed
-            # export's manifest instead, so dest still describes this attempt.
-            manifest["ok"] = False
-            manifest["reason"] = f"{type(e).__name__}: {e}"[:300]
-            built = _write_export(
-                dest.parent, prefix, {}, json.dumps(manifest, indent=2).encode()
-            )
-        _install(built, dest)
-        return manifest
 
     async def restore_winner(self) -> bool:
         """Restore the winning commit; True once the workspace holds it. A

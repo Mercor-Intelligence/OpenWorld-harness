@@ -1,7 +1,9 @@
 import base64
+import errno
 import io
 import logging
 import os
+import stat
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -174,10 +176,20 @@ def save(
         # symlink the agent planted there.
         dir_fd = os.open(images, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+            # Nor block on a FIFO planted at the name: only a regular file is
+            # written, truncated after the check.
+            flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
             fd = os.open(name, flags, 0o644, dir_fd=dir_fd)
         finally:
             os.close(dir_fd)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", name)
+            os.set_blocking(fd, True)
+            os.ftruncate(fd, 0)
+        except BaseException:
+            os.close(fd)
+            raise
         with os.fdopen(fd, "wb") as out:
             out.write(data)
     except (OSError, ValueError) as e:

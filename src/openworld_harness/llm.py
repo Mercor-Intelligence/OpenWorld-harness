@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 import uuid
@@ -28,7 +29,6 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai.chat.gpt_5_transformation import OpenAIGPT5Config
 from litellm.types.utils import ModelResponse
 
-from openworld_harness import utils
 from openworld_harness.config import BUDGET_MARGIN_SEC, ProximusConfig
 
 _MODEL_REGISTRATION_LOCK = threading.Lock()
@@ -336,6 +336,91 @@ def is_proxied_timeout_error(error: BaseException) -> bool:
     ) and _PROXIED_TIMEOUT_MARKER in _error_text(error)
 
 
+# The one passing condition a provider reports as a 400 rather than a 429 or
+# 5xx (see is_provider_overloaded_error).
+_PROVIDER_OVERLOADED_MARKER = "service overloaded"
+
+
+def is_provider_overloaded_error(error: BaseException) -> bool:
+    """Fireworks answers a call it has no capacity for with HTTP 400
+    ``invalid_request_error``, "service overloaded, please try again later".
+    litellm raises a 400 as a BadRequestError, a fatal class here, so one such
+    call ended its trial; under load that took out many trials within minutes.
+    It is retried like a rate limit, with the jittered backoff and within the
+    budget.
+
+    Why only this text: across a month of production faults on OpenAI,
+    Anthropic, Vertex, Vercel, Fireworks and Baseten, every other 400 was a
+    request the provider would refuse again (context or prompt length,
+    images, missing reasoning, invalid tool calls, invalid values, Anthropic
+    ``messages.N.content``), and every other passing condition arrived as a
+    class this harness already retries (RateLimitError,
+    ServiceUnavailableError, InternalServerError, BadGatewayError, APIError,
+    Timeout, APIConnectionError, MidStreamFallbackError) or as a proxied
+    ``litellm.Timeout`` 400 (is_proxied_timeout_error). A context-window 400
+    (a BadRequestError subclass) never matches."""
+    if not isinstance(error, litellm.exceptions.BadRequestError) or isinstance(
+        error, litellm.exceptions.ContextWindowExceededError
+    ):
+        return False
+    return _PROVIDER_OVERLOADED_MARKER in _error_text(error)
+
+
+def _reject_non_json_number(token: str) -> Any:
+    """``json.loads``'s hook for NaN and the infinities, which strict JSON
+    parsers refuse."""
+    raise ValueError(f"{token} is not JSON")
+
+
+def replayable_arguments(raw_arguments: str) -> str:
+    """A tool call's arguments as history may carry them: unchanged when they
+    are a JSON object, else that text wrapped in one,
+    ``{"_invalid_arguments": "<the text>"}``. Fireworks checks every past tool
+    call on each request and 400s one whose arguments are not a JSON object,
+    so replaying a malformed call as it came ends the run on the next turn.
+    Its GLM-5.3 tool-call parser makes such calls when a reply writes
+    tool-call markup into a command (an OpenWorldEngineer task building
+    chat-format SFT data): it cuts the command at the markup. The call has
+    already failed and the model already has the "Invalid arguments" result;
+    the wrapper keeps what it sent readable without failing the request.
+    Blank arguments are ``{}``, as ``Tool.call`` runs them. Python's decoder
+    accepts bare ``NaN`` and ``Infinity``, which are not JSON, so they count as
+    invalid here."""
+    if not (raw_arguments or "").strip():
+        return "{}"
+    try:
+        value = json.loads(raw_arguments, parse_constant=_reject_non_json_number)
+    except (ValueError, TypeError):  # JSONDecodeError is a ValueError
+        value = None
+    if isinstance(value, dict):
+        return raw_arguments
+    return json.dumps({"_invalid_arguments": raw_arguments})
+
+
+# A function name every provider takes in history (OpenAI's pattern and
+# length; Anthropic 400s a past tool_use outside it).
+_REPLAYABLE_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+INVALID_TOOL_NAME = "invalid_tool_call"
+
+
+def replayable_function(name: str, raw_arguments: str) -> dict[str, str]:
+    """A tool call's function as history may carry it. The parser that cuts a
+    command at tool-call markup also turns the markup into a call of its own,
+    named with the markup's text (a newline and a JSON object). Such a name is
+    replayed as INVALID_TOOL_NAME, the name and the arguments as sent kept in
+    the arguments; any other call keeps its name and gets
+    ``replayable_arguments``. The call has already failed ("not available"),
+    and its result pairs with it by id, not name."""
+    if _REPLAYABLE_TOOL_NAME.fullmatch(name or ""):
+        return {"name": name, "arguments": replayable_arguments(raw_arguments)}
+    return {
+        "name": INVALID_TOOL_NAME,
+        "arguments": json.dumps(
+            {"_invalid_name": name, "_invalid_arguments": raw_arguments}
+        ),
+    }
+
+
 def _is_retryable(error: BaseException) -> bool:
     """Provider refusals (ContentPolicyViolationError, and the plain
     BadRequestErrors in ``_REFUSAL_CODES``) are retryable despite subclassing
@@ -374,6 +459,9 @@ def _is_retryable(error: BaseException) -> bool:
         return True
     if is_proxied_timeout_error(error):
         # A timeout behind a LiteLLM proxy arrives as a 400.
+        return True
+    if is_provider_overloaded_error(error):
+        # Fireworks sends "service overloaded" as a 400.
         return True
     if is_request_too_large_error(error):
         # Deterministic for a given history (verbatim replays carry the same
@@ -605,10 +693,20 @@ class _ProviderHealth:
             return
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(self._path.suffix + ".tmp")
-            with utils.open_log(tmp) as f:
-                f.write(json.dumps(self._data, sort_keys=True))
-            tmp.replace(self._path)
+            # A fresh name each time, made with O_EXCL and never followed, so
+            # nothing planted at a fixed .tmp name stops the writes.
+            fd, name = tempfile.mkstemp(
+                prefix=self._path.name + ".", suffix=".tmp", dir=self._path.parent
+            )
+            tmp = Path(name)
+            try:
+                os.fchmod(fd, 0o644)  # mkstemp's 0600; open() gave 0666 less the umask
+                with os.fdopen(fd, "w") as f:
+                    f.write(json.dumps(self._data, sort_keys=True))
+                tmp.replace(self._path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
         except OSError as error:
             self._logger.debug("Could not write provider health: %s", error)
 
@@ -1573,10 +1671,8 @@ class LLM:
                 {
                     "id": call.call_id,
                     "type": "function",
-                    "function": {
-                        "name": call.name,
-                        "arguments": call.raw_arguments,
-                    },
+                    # Never replay a malformed call (see replayable_function).
+                    "function": replayable_function(call.name, call.raw_arguments),
                 }
                 for call in parsed.tool_calls
             ]

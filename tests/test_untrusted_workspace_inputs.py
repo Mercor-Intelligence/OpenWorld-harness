@@ -4,6 +4,7 @@ bind-mounted into the sandbox. None of it may run a command for the harness,
 and no harness record is written through it."""
 
 import asyncio
+import base64
 import logging
 import os
 import re
@@ -18,7 +19,7 @@ from pathlib import Path
 import pytest
 from harbor.environments.base import ExecResult
 
-from openworld_harness import llm, memwatch, utils
+from openworld_harness import images, llm, memwatch, utils
 from openworld_harness.submissions import Submissions
 from tests.test_memwatch import PollEnv, make_watchdog
 
@@ -114,7 +115,9 @@ def _signed_commit(git: Callable[..., str], parent: str, subject: str) -> str:
         "gpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n"
         f" -----END PGP SIGNATURE-----\n\n{subject}\n"
     )
-    return git("hash-object", "-t", "commit", "-w", "--stdin", "--literally", input=body)
+    return git(
+        "hash-object", "-t", "commit", "-w", "--stdin", "--literally", input=body
+    )
 
 
 @pytest.mark.parametrize("shell", ["bash", "sh"])
@@ -124,7 +127,11 @@ def test_harness_git_runs_nothing_the_model_put_in_the_repository(tmp_path, shel
     repo, marks, home = tmp_path / "repo", tmp_path / "marks", tmp_path / "home"
     for d in (repo, marks, home):
         d.mkdir()
-    base_env = {"PATH": os.environ["PATH"], "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1"}
+    base_env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(home),
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
 
     def git(*args: str, cwd: Path = repo, input: str | None = None) -> str:
         done = subprocess.run(
@@ -325,7 +332,11 @@ def test_a_submission_record_is_kept_in_memory_not_written_through_a_link(
     logs = tmp_path / "logs"
     target = _plant_link(logs / "submissions.jsonl", tmp_path)
     subs = Submissions(
-        logs, None, workdir="/w", elapsed_sec=lambda: 0.0, logger=logger  # type: ignore[arg-type]
+        logs,
+        None,
+        workdir="/w",
+        elapsed_sec=lambda: 0.0,
+        logger=logger,  # type: ignore[arg-type]
     )
     subs._append({"index": 1, "event": "submission", "description": "$(id)"})
     assert target.read_text() == "untouched\n"
@@ -343,13 +354,29 @@ def test_an_artifact_is_not_written_through_a_link(tmp_path):
 
 def test_provider_health_is_not_written_through_a_link(tmp_path):
     path = tmp_path / "logs" / "provider_health.json"
-    target = _plant_link(path.with_suffix(".json.tmp"), tmp_path)
-    llm._ProviderHealth(path, "m", logger).success()
+    target = _plant_link(path, tmp_path)
+    llm._ProviderHealth(path, "m", logger)
     assert target.read_text() == "untouched\n"
-    assert not path.exists()
-    (tmp_path / "logs" / "provider_health.json.tmp").unlink()
-    llm._ProviderHealth(path, "m", logger).success()
-    assert '"state"' in path.read_text()
+    assert not path.is_symlink() and '"state"' in path.read_text()
+    assert sorted(p.name for p in path.parent.iterdir()) == ["provider_health.json"]
+    assert path.stat().st_mode & 0o777 == 0o644
+
+
+def test_nothing_planted_at_a_temp_name_stops_provider_health_writes(tmp_path):
+    # A fixed temp name (provider_health.json.tmp) holding a link or a FIFO
+    # would fail every later write of the run; each write takes a fresh one.
+    path = tmp_path / "logs" / "provider_health.json"
+    target = _plant_link(path.with_suffix(".json.tmp"), tmp_path)
+    os.mkfifo(tmp_path / "logs" / "provider_health.json.x.tmp")
+    health = llm._ProviderHealth(path, "m", logger)
+    health.retrying(RuntimeError("overloaded"), 5.0)
+    assert '"retrying"' in path.read_text()
+    assert target.read_text() == "untouched\n"
+    assert sorted(p.name for p in path.parent.iterdir()) == [
+        "provider_health.json",
+        "provider_health.json.tmp",
+        "provider_health.json.x.tmp",
+    ]
 
 
 async def test_memory_samples_are_not_written_through_a_link(tmp_path):
@@ -360,6 +387,34 @@ async def test_memory_samples_are_not_written_through_a_link(tmp_path):
     await watchdog.check(sample=True)
     assert watchdog.n_samples == 1  # still sampled, just not persisted
     assert target.read_text() == "untouched\n"
+
+
+def test_an_image_is_not_written_into_a_fifo_and_does_not_block(tmp_path):
+    logs = tmp_path / "logs"
+    (logs / "images").mkdir(parents=True)
+    os.mkfifo(logs / "images" / "turn0001-00.png")  # an open with no reader blocks
+    attachment = ("image/png", base64.b64encode(b"agent-made").decode())
+    outcome: list[object] = []
+    thread = threading.Thread(
+        target=lambda: outcome.append(
+            images.save(attachment, logs, turn=1, index=0, logger=logger)
+        ),
+        daemon=True,
+    )
+    thread.start()
+    thread.join(5)
+    assert outcome == [None], "images.save blocked on a FIFO"
+
+
+def test_an_image_replaces_a_longer_one_at_its_name(tmp_path):
+    # Truncated only after the regular-file check, but truncated.
+    logs = tmp_path / "logs"
+    (logs / "images").mkdir(parents=True)
+    (logs / "images" / "turn0001-00.png").write_bytes(b"x" * 100)
+    attachment = ("image/png", base64.b64encode(b"short").decode())
+    saved = images.save(attachment, logs, turn=1, index=0, logger=logger)
+    assert saved == "images/turn0001-00.png"
+    assert (logs / "images" / "turn0001-00.png").read_bytes() == b"short"
 
 
 def test_no_harness_module_opens_a_log_any_other_way():

@@ -14,11 +14,15 @@
 """
 
 import asyncio
+import errno
 import json
 import logging
 import os
 import shutil
 import subprocess
+import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -454,6 +458,9 @@ def real_repo(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(
         submissions_mod, "EXPORT_SANDBOX_DIR", str(tmp_path / "sandbox-export")
     )
+    host_tmp = tmp_path / "host-tmp"  # where an export stages its downloads
+    host_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(host_tmp))
     home = tmp_path / "home"
     home.mkdir()
     repo = tmp_path / "repo"
@@ -549,8 +556,12 @@ async def test_export_refuses_a_staging_parent_others_can_write(
 
 
 def leftovers(logs: Path) -> list[str]:
-    """Build and set-aside directories an export left beside its dest."""
-    return sorted(p.name for p in logs.iterdir() if p.name.startswith(".winner."))
+    """Build and set-aside directories an export left beside its dest, and host
+    staging directories it left behind."""
+    staged = logs / "host-tmp"
+    return sorted(p.name for p in logs.iterdir() if p.name.startswith(".winner.")) + (
+        sorted(p.name for p in staged.iterdir()) if staged.is_dir() else []
+    )
 
 
 def unlock(path: Path) -> None:
@@ -659,26 +670,169 @@ async def test_a_failed_export_replaces_the_old_winner(real_repo, tmp_path):
         unlock(tmp_path)
 
 
+def _no_link(*args, **kwargs):
+    raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+
+@pytest.mark.parametrize("linked", [True, False], ids=["linked", "copied"])
 async def test_a_name_planted_in_the_new_export_leaves_a_failed_manifest(
-    real_repo, tmp_path, monkeypatch
+    real_repo, tmp_path, monkeypatch, linked
 ):
-    # Only a name planted in the fresh export directory can fail a copy; dest
-    # must still describe this attempt, as a failed export.
+    # Only a name planted in the fresh export directory can fail placing a
+    # download; dest must still describe this attempt, as a failed export.
     repo, home, subs = real_repo
     await subs.ensure_git()
     (repo / "main.py").write_text("print('v2')\n")
     submission = await subs.submit("")
-    real_create = submissions_mod._create_in
+    if not linked:
+        monkeypatch.setattr(submissions_mod.os, "link", _no_link)
+    real_place = submissions_mod._place
 
-    def planted_create(dir_fd, name):
+    def planted_place(src, source, dir_fd, name):
         if name == "sub.tar":
             os.symlink("/etc/passwd", name, dir_fd=dir_fd)
-        return real_create(dir_fd, name)
+        return real_place(src, source, dir_fd, name)
 
-    monkeypatch.setattr(submissions_mod, "_create_in", planted_create)
+    monkeypatch.setattr(submissions_mod, "_place", planted_place)
     manifest = await subs.export(1, submission.hash, tmp_path / "winner", None)
     assert manifest["ok"] is False and "FileExistsError" in manifest["reason"]
     assert sorted(p.name for p in (tmp_path / "winner").iterdir()) == ["manifest.json"]
+    assert leftovers(tmp_path) == []
+
+
+async def _submitted(repo: Path, subs: Submissions, text: str = "print('v2')\n"):
+    await subs.ensure_git()
+    (repo / "main.py").write_text(text)
+    return await subs.submit("")
+
+
+async def test_an_export_is_never_held_twice(real_repo, tmp_path, monkeypatch):
+    # The host staging directory and dest share a filesystem: each download is
+    # hard-linked into the export, not copied.
+    repo, home, subs = real_repo
+    submission = await _submitted(repo, subs)
+
+    def no_copy(*args, **kwargs):
+        raise AssertionError("a download was copied")
+
+    monkeypatch.setattr(submissions_mod.shutil, "copyfileobj", no_copy)
+    manifest = await subs.export(1, submission.hash, tmp_path / "winner", None)
+    assert manifest["ok"] is True, manifest
+    for name in submissions_mod.EXPORT_FILES:
+        st = (tmp_path / "winner" / name).stat()
+        # staging's name is gone, and the mode is a copy's
+        assert st.st_nlink == 1 and st.st_mode & 0o777 == 0o644
+    assert leftovers(tmp_path) == []
+
+
+async def test_an_export_on_another_filesystem_is_copied(
+    real_repo, tmp_path, monkeypatch
+):
+    repo, home, subs = real_repo
+    submission = await _submitted(repo, subs)
+    monkeypatch.setattr(submissions_mod.os, "link", _no_link)
+    manifest = await subs.export(1, submission.hash, tmp_path / "winner", None)
+    assert manifest["ok"] is True, manifest
+    assert (tmp_path / "winner" / "sub.tar").stat().st_size > 0
+    assert leftovers(tmp_path) == []
+
+
+@pytest.mark.parametrize("linked", [True, False], ids=["linked", "copied"])
+@pytest.mark.parametrize("name", ["sub.tar", "deleted.z"])
+async def test_a_downloaded_link_is_never_read_through(
+    real_repo, tmp_path, monkeypatch, name, linked
+):
+    # Harbor's Docker transport keeps a link the sandbox made: the export must
+    # not copy the host file it points at.
+    repo, home, subs = real_repo
+    submission = await _submitted(repo, subs)
+    if not linked:
+        monkeypatch.setattr(submissions_mod.os, "link", _no_link)
+    secret = tmp_path / "host-secret"
+    secret.write_text("host-only credential\n")
+    download = subs._environment.download_file
+
+    async def link_download(source_path, target_path):
+        if Path(target_path).name == name:
+            os.symlink(secret, target_path)
+        else:
+            await download(source_path, target_path)
+
+    subs._environment.download_file = link_download
+    manifest = await subs.export(1, submission.hash, tmp_path / "winner", None)
+    assert manifest["ok"] is False and "OSError" in manifest["reason"]
+    assert sorted(p.name for p in (tmp_path / "winner").iterdir()) == ["manifest.json"]
+    for path in (tmp_path / "winner").rglob("*"):
+        assert "host-only credential" not in path.read_text(errors="replace")
+    assert leftovers(tmp_path) == []
+
+
+async def test_an_export_never_follows_a_linked_parent(real_repo, tmp_path):
+    # With logs_dir mounted into the sandbox, the agent could replace a
+    # directory below it, dest's parent, with a link.
+    repo, home, subs = real_repo
+    submission = await _submitted(repo, subs)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    (tmp_path / "logs" / "exports").symlink_to(outside)
+    with pytest.raises(OSError):
+        await subs.export(
+            1, submission.hash, tmp_path / "logs" / "exports" / "winner", None
+        )
+    assert list(outside.iterdir()) == []
+    assert leftovers(tmp_path) == []
+
+
+async def test_the_assembly_runs_off_the_event_loop(real_repo, tmp_path, monkeypatch):
+    repo, home, subs = real_repo
+    submission = await _submitted(repo, subs)
+    real_write = submissions_mod._write_export
+    copying = threading.Event()
+
+    def slow_write(*args, **kwargs):
+        copying.set()
+        time.sleep(1.0)  # a large export's copy
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(submissions_mod, "_write_export", slow_write)
+    ticks = 0
+    export = asyncio.create_task(
+        subs.export(1, submission.hash, tmp_path / "winner", None)
+    )
+    while not copying.is_set():
+        await asyncio.sleep(0.01)
+    while not export.done():
+        ticks += 1
+        await asyncio.sleep(0.05)
+    assert (await export)["ok"] is True
+    assert ticks >= 10, "the event loop stalled while the export was copied"
+
+
+async def test_a_cancelled_export_is_never_installed(real_repo, tmp_path, monkeypatch):
+    repo, home, subs = real_repo
+    winner = tmp_path / "winner"
+    first = await _submitted(repo, subs)
+    assert (await subs.export(1, first.hash, winner, None))["ok"] is True
+    second = await _submitted(repo, subs, "print('v3')\n")
+    real_write = submissions_mod._write_export
+    copying = threading.Event()
+
+    def slow_write(*args, **kwargs):
+        copying.set()
+        time.sleep(0.5)
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(submissions_mod, "_write_export", slow_write)
+    export = asyncio.create_task(subs.export(2, second.hash, winner, None))
+    while not copying.is_set():
+        await asyncio.sleep(0.01)
+    export.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await export
+    # Cancellation waited for the thread: nothing lands later, nothing is left.
+    await asyncio.sleep(0.7)
+    assert json.loads((winner / "manifest.json").read_text())["commit"] == first.hash
     assert leftovers(tmp_path) == []
 
 
@@ -801,6 +955,44 @@ def test_errno_minus_5_is_a_lost_sandbox():
     assert tools._is_environment_transport_loss(error)
 
 
+def install(built: Path, dest: Path) -> None:
+    fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        submissions_mod._install(built.name, dest.name, fd)
+    finally:
+        os.close(fd)
+
+
+def test_a_plant_gone_before_it_is_set_aside_does_not_strand_the_previous_export(
+    tmp_path, monkeypatch
+):
+    # The name at dest vanishes between the check and the set-aside rename: the
+    # install goes on, and the previous export is not left at a hidden name.
+    dest = tmp_path / "winner"
+    dest.mkdir()
+    (dest / "manifest.json").write_text("previous")
+    built = tmp_path / ".winner.new-x"
+    built.mkdir()
+    (built / "manifest.json").write_text("new")
+    real_rename = os.rename
+    planted = []
+
+    def contested_rename(src, dst, **kw):
+        if src == built.name and not planted:
+            planted.append(True)
+            dest.write_text("plant")  # planted after the previous export moved aside
+            raise OSError(17, "File exists")
+        if src == dest.name and dest.is_file():
+            dest.unlink()  # and gone again before it is moved aside
+            raise FileNotFoundError(2, "No such file or directory")
+        real_rename(src, dst, **kw)
+
+    monkeypatch.setattr(submissions_mod.os, "rename", contested_rename)
+    install(built, dest)
+    assert (dest / "manifest.json").read_text() == "new"
+    assert leftovers(tmp_path) == []
+
+
 def test_a_lost_install_keeps_the_previous_export(tmp_path, monkeypatch):
     # A name planted at dest between the two renames fails the install; the
     # previous export must survive it.
@@ -811,14 +1003,14 @@ def test_a_lost_install_keeps_the_previous_export(tmp_path, monkeypatch):
     built.mkdir()
     real_rename = os.rename
 
-    def contested_rename(src, dst):
-        if Path(src) == built:
+    def contested_rename(src, dst, **kw):
+        if src == built.name:
             raise OSError(66, "Directory not empty")  # the agent got there first
-        real_rename(src, dst)
+        real_rename(src, dst, **kw)
 
     monkeypatch.setattr(submissions_mod.os, "rename", contested_rename)
     with pytest.raises(OSError):
-        submissions_mod._install(built, dest)
+        install(built, dest)
     assert (dest / "manifest.json").read_text() == "previous"
     assert not built.exists()
     assert leftovers(tmp_path) == []
@@ -837,14 +1029,14 @@ def test_a_contested_install_leaves_no_set_aside_trees(tmp_path, monkeypatch):
     real_rename = os.rename
     contested = iter([True, True, False])
 
-    def contested_rename(src, dst):
-        if Path(src) == built and next(contested):
+    def contested_rename(src, dst, **kw):
+        if src == built.name and next(contested):
             (dest / "planted").mkdir(parents=True)  # the agent got there first
             raise OSError(66, "Directory not empty")
-        real_rename(src, dst)
+        real_rename(src, dst, **kw)
 
     monkeypatch.setattr(submissions_mod.os, "rename", contested_rename)
-    submissions_mod._install(built, dest)
+    install(built, dest)
     assert (dest / "manifest.json").read_text() == "new"
     assert leftovers(tmp_path) == []
 
@@ -859,15 +1051,15 @@ def test_a_lost_install_puts_back_the_previous_export_not_a_plant(
     built.mkdir()
     real_rename = os.rename
 
-    def contested_rename(src, dst):
-        if Path(src) == built:
+    def contested_rename(src, dst, **kw):
+        if src == built.name:
             (dest / "planted").mkdir(parents=True)
             raise OSError(66, "Directory not empty")
-        real_rename(src, dst)
+        real_rename(src, dst, **kw)
 
     monkeypatch.setattr(submissions_mod.os, "rename", contested_rename)
     with pytest.raises(OSError):
-        submissions_mod._install(built, dest)
+        install(built, dest)
     # The last plant still holds dest, so the previous export stays aside.
     kept = [p for p in tmp_path.glob(".winner.old-*")]
     assert [(p / "manifest.json").read_text() for p in kept] == ["previous"]
